@@ -1,9 +1,12 @@
 import json
+import sys
 
 import pytest
 import requests
 
 from gwlayers import retention
+from gwlayers.__main__ import main
+from gwlayers.models import MODELS
 
 BASE = "https://layers.example"
 MODEL = "gfs"
@@ -111,6 +114,46 @@ def test_carry_forward_only_newest_other_run(monkeypatch, tmp_path):
         assert path.read_bytes() == assets[f"v1/{path.relative_to(tmp_path).as_posix()}"]
     assert len(http.urls) == 66
     assert not any(NEW["id"] in url or OLDER["id"] in url for url in http.urls)
+
+
+def test_cli_rebuild_replaces_live_run_and_keeps_previous(monkeypatch, tmp_path):
+    assets = live_assets(NEW, PREVIOUS)
+    http = FakeHTTP(assets)
+    monkeypatch.setattr(retention.requests, "Session", lambda: http)
+    frame = "2026-11-25T07:00:00Z"
+    for grid in MODELS[MODEL].grids:
+        metadata_path = tmp_path / "data_spatial" / grid.name / "latest.json"
+        metadata_path.parent.mkdir(parents=True)
+        metadata_path.write_text(json.dumps({
+            "completed": True, "reference_time": NEW["run"],
+            "valid_times": [frame], "variables": list(grid.fields.values()),
+        }))
+
+    def write_run(_workspace, run_dir, *_args):
+        tile = run_dir / "wind/0_0.webp"
+        tile.parent.mkdir(parents=True)
+        size = tile.write_bytes(b"rebuilt")
+        return {"wind": {"0_0": size}}, {"frames": {frame: 0}, "frames_wall": 0, "atlases_wall": 0}
+
+    monkeypatch.setattr("gwlayers.build._write_run", write_run)
+    out = tmp_path / "public"
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", [
+        "gwlayers", "build", "--source-root", str(tmp_path), "--out", str(out),
+        "--previous-base", BASE, "--hours", "1", "--force", "--rebuild",
+    ])
+
+    assert main() == 0
+    assert {"skip=false", f"run_id={NEW['id']}"} <= set(output.read_text().splitlines())
+    rebuilt = retention.run_record(MODEL, NEW["id"], NEW["run"], [frame])
+    manifest = json.loads((out / "v1/manifest.json").read_text())
+    assert manifest["models"][MODEL]["runs"] == [rebuilt, PREVIOUS]
+    rebuilt_index = out / rebuilt["index"]
+    assert json.loads(rebuilt_index.read_text())["frames"] == [frame]
+    assert (rebuilt_index.parent / "wind/0_0.webp").read_bytes() == b"rebuilt"
+    assert (out / PREVIOUS["index"]).read_bytes() == assets[PREVIOUS["index"]]
+    assert not any(NEW["id"] in url for url in http.urls)
 
 
 @pytest.mark.parametrize("asset", [None, b"bad", b"too long"])

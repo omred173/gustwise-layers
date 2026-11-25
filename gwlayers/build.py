@@ -148,7 +148,7 @@ def build(args):
 
     previous_base = None if args.no_previous else args.previous_base
     live_manifest = fetch_live_manifest(previous_base)
-    if already_published(live_manifest, args.model, run_id):
+    if not args.rebuild and already_published(live_manifest, args.model, run_id):
         LOG.info("Run %s is already live", run_id)
         return run_id, None
     _check_freshness(run, datetime.now(UTC), args.force)

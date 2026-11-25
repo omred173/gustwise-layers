@@ -9,6 +9,10 @@ on:
         description: Allow a run older than 18 hours
         type: boolean
         default: false
+      rebuild:
+        description: Rebuild and republish a run already listed in the live manifest
+        type: boolean
+        default: false
       deploy:
         description: Deploy the generated assets to Cloudflare
         type: boolean
@@ -49,18 +53,25 @@ jobs:
         id: build
         env:
           FORCE: ${{ inputs.force }}
+          REBUILD: ${{ inputs.rebuild }}
         run: |
           args=(build --model gfs --out public)
           if [[ "$FORCE" == true ]]; then
             args+=(--force)
           fi
+          if [[ "$REBUILD" == true ]]; then
+            args+=(--rebuild)
+          fi
           python -m gwlayers "${args[@]}"
 
       - name: Summarize asset sizes
         if: steps.build.outputs.skip != 'true'
+        env:
+          BUILD_WALL_TIME_SECONDS: ${{ steps.build.outputs.wall_time_seconds }}
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
+          import os
           from pathlib import Path
 
           public = Path('public')
@@ -78,6 +89,8 @@ jobs:
                       total_bytes += byte_count
                       print(f"| {model} | {run['id']} | {product} | {files} | {byte_count:,} |")
           print(f'| **Total** | | | **{total_files}** | **{total_bytes:,}** |')
+          if wall_time := os.environ.get('BUILD_WALL_TIME_SECONDS'):
+              print(f'\nBuild wall time: {float(wall_time):.2f} s')
           PY
 
       - name: Deploy static assets
@@ -101,43 +114,80 @@ jobs:
           import subprocess
           from pathlib import Path
           from tempfile import TemporaryDirectory
-          from time import time_ns
+          from time import monotonic, sleep, time_ns
 
           base = os.environ['LAYERS_BASE_URL'].rstrip('/')
           run_id = os.environ['RUN_ID']
-          cache_bust = time_ns()
+          index_path = f'v1/gfs/{run_id}/index.json'
+          started = monotonic()
 
           with TemporaryDirectory() as scratch:
               response_path = Path(scratch) / 'response'
 
-              def fetch(path):
-                  result = subprocess.run(
-                      ['curl', '--fail', '--silent', '--show-error', '--retry', '4',
-                       '--retry-all-errors', '--retry-max-time', '30', '--max-time', '30',
-                       '--header', 'Origin: https://example.invalid',
-                       '--output', str(response_path), '--write-out',
-                       '%{http_code}\n%header{access-control-allow-origin}\n',
-                       f'{base}/{path}?smoke={cache_bust}'],
-                      check=True, stdout=subprocess.PIPE, text=True,
-                  )
-                  if result.stdout.splitlines() != ['200', '*']:
-                      raise SystemExit(f'{path} did not return HTTP 200 and wildcard CORS')
-                  return response_path.read_bytes()
+              def fetch(path, validate):
+                  url_started = monotonic()
+                  deadline = url_started + 180
+                  delay = 1
+                  attempts = 0
+                  failure = 'deadline exceeded'
+                  while (remaining := deadline - monotonic()) > 0:
+                      attempts += 1
+                      try:
+                          result = subprocess.run(
+                              ['curl', '--silent', '--show-error',
+                               '--header', 'Origin: https://example.invalid',
+                               '--output', str(response_path), '--write-out',
+                               '%{http_code}\n%header{access-control-allow-origin}\n',
+                               f'{base}/{path}?smoke={time_ns()}'],
+                              stdout=subprocess.PIPE, text=True, timeout=min(15, remaining),
+                          )
+                          if result.returncode:
+                              raise ValueError(f'curl exited with status {result.returncode}')
+                          status, _, cors = result.stdout.rstrip('\n').partition('\n')
+                          if status != '200':
+                              raise ValueError(f'HTTP {status}')
+                          if cors != '*':
+                              raise ValueError('expected wildcard CORS')
+                          response = response_path.read_bytes()
+                          data = validate(response)
+                      except subprocess.TimeoutExpired:
+                          failure = 'request timed out'
+                      except ValueError as error:
+                          failure = str(error)
+                      else:
+                          elapsed = monotonic() - url_started
+                          print(f'{path} OK ({len(response)} bytes, {elapsed:.1f}s, {attempts} attempts)', flush=True)
+                          return data
 
-              manifest = json.loads(fetch('v1/manifest.json'))
-              index_path = f'v1/gfs/{run_id}/index.json'
-              if not any(run['id'] == run_id and run['index'] == index_path
-                         for run in manifest['models']['gfs']['runs']):
-                  raise SystemExit(f'Manifest is missing run {run_id}')
-              index = json.loads(fetch(index_path))
+                      pause = min(delay, deadline - monotonic())
+                      if pause > 0:
+                          print(f'{path} attempt {attempts} failed ({failure}), retrying in {pause:.1f}s', flush=True)
+                          sleep(pause)
+                          delay = min(delay * 2, 10)
+
+                  elapsed = monotonic() - url_started
+                  raise SystemExit(f'{path} failed after {elapsed:.1f}s and {attempts} attempts ({failure})')
+
+              def check_manifest(response):
+                  manifest = json.loads(response)
+                  runs = manifest.get('models', {}).get('gfs', {}).get('runs', [])
+                  if not any(run['id'] == run_id and run['index'] == index_path for run in runs):
+                      raise ValueError(f'manifest is missing run {run_id}')
+
+              fetch('v1/manifest.json', check_manifest)
+              index = fetch(index_path, json.loads)
               for product in ('wind', 'wx'):
                   for tile in ('4_1', '1_1'):
                       path = f'v1/gfs/{run_id}/{product}/{tile}.webp'
-                      actual = len(fetch(path))
                       expected = index['files'][product][tile]
-                      if actual != expected:
-                          raise SystemExit(f'{path} has {actual} bytes, expected {expected}')
-                      print(f'{path} OK ({actual} bytes)')
+
+                      def check_tile(response):
+                          if len(response) != expected:
+                              raise ValueError(f'{len(response)} bytes, expected {expected}')
+
+                      fetch(path, check_tile)
+
+          print(f'Deployment smoke checks completed in {monotonic() - started:.1f}s')
           PY
 
       - name: Note missing deployment credentials

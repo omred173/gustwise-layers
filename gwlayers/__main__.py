@@ -24,6 +24,7 @@ def _options():
     previous.add_argument("--previous-base", default=os.getenv("LAYERS_BASE_URL") or PREVIOUS_BASE)
     previous.add_argument("--no-previous", action="store_true")
     command.add_argument("--force", action="store_true", help="Allow builds for runs older than 18 hours")
+    command.add_argument("--rebuild", action="store_true", help="Rebuild a run already listed in the live manifest")
     command.add_argument("--run", metavar="YYYYMMDDHH", help="Require this run in both latest metadata files")
     cpu_count = getattr(os, "process_cpu_count", os.cpu_count)
     command.add_argument("--workers", type=int, default=cpu_count() or 1)
@@ -45,6 +46,8 @@ def _report(run_id, timings):
             print(f"skip={str(timings is None).lower()}", file=stream)
             if run_id is not None:
                 print(f"run_id={run_id}", file=stream)
+            if timings is not None:
+                print(f"wall_time_seconds={timings['total_wall']:.2f}", file=stream)
     if timings is None:
         return
     frames = timings["frames"]

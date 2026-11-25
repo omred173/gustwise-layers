@@ -45,7 +45,7 @@ Tile atlases and run indexes are cached as immutable for one year. The manifest 
 
 ## Builds and deployment
 
-The workflow checks for runs at 05:50, 11:50, 17:50, and 23:50 UTC. It can also run on demand. A build exits successfully when the live manifest already lists the selected run. Use `--force` to allow a run more than 18 hours old.
+The workflow checks for runs at 05:50, 11:50, 17:50, and 23:50 UTC. It can also run on demand. The build skips a run already listed in the live manifest by default. Use `--rebuild` or the workflow's `rebuild` input to build and republish it under the same run ID. Use `--force` to allow a run more than 18 hours old.
 
 Each deployment replaces the full assets directory. The build carries forward the newest other live run after verifying every file against its index. If verification or download fails, the build publishes the new run alone. The manifest retains up to two runs. `LAYERS_BASE_URL` or `--previous-base` selects the live origin used for this check. `--no-previous` disables live lookups.
 
