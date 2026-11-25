@@ -1,0 +1,7 @@
+{
+  "name": "gustwise-layers",
+  "private": true,
+  "devDependencies": {
+    "wrangler": "4.168.0"
+  }
+}

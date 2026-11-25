@@ -1,0 +1,11 @@
+public/v1/
+.gwlayers-*/
+fixtures/
+*.om
+.venv/
+node_modules/
+__pycache__/
+.pytest_cache/
+.wrangler/
+.dev.vars
+.env*

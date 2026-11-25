@@ -1,0 +1,17 @@
+/*
+  Access-Control-Allow-Origin: *
+  Access-Control-Allow-Methods: GET, HEAD, OPTIONS
+  X-Content-Type-Options: nosniff
+
+# Cloudflare allows one wildcard per rule. Placeholders match directory segments.
+/v1/:model/:run/:product/*.webp
+  Cache-Control: public, max-age=31536000, immutable
+
+/v1/:model/:run/index.json
+  Cache-Control: public, max-age=31536000, immutable
+
+/v1/manifest.json
+  Cache-Control: public, max-age=300
+
+/v1/scales.json
+  Cache-Control: public, max-age=300

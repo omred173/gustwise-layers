@@ -1,0 +1,159 @@
+name: Weather layers
+
+on:
+  schedule:
+    - cron: '50 5,11,17,23 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Allow a run older than 18 hours
+        type: boolean
+        default: false
+      deploy:
+        description: Deploy the generated assets to Cloudflare
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: layers
+  cancel-in-progress: false
+
+jobs:
+  layers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HAS_CF: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+      HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+      LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd-7cf.workers.dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies and run tests
+        run: python -m pip install -r requirements-dev.txt && python -m pytest -q
+
+      - name: Build weather layers
+        id: build
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=(build --model gfs --out public)
+          if [[ "$FORCE" == true ]]; then
+            args+=(--force)
+          fi
+          python -m gwlayers "${args[@]}"
+
+      - name: Summarize asset sizes
+        if: steps.build.outputs.skip != 'true'
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          public = Path('public')
+          manifest = json.loads((public / 'v1/manifest.json').read_text(encoding='utf-8'))
+          print('\n### Tile atlas sizes\n')
+          print('| Model | Run | Product | Files | Bytes |')
+          print('| --- | --- | --- | ---: | ---: |')
+          total_files = total_bytes = 0
+          for model, metadata in manifest['models'].items():
+              for run in metadata['runs']:
+                  index = json.loads((public / run['index']).read_text(encoding='utf-8'))
+                  for product, sizes in index['files'].items():
+                      files, byte_count = len(sizes), sum(sizes.values())
+                      total_files += files
+                      total_bytes += byte_count
+                      print(f"| {model} | {run['id']} | {product} | {files} | {byte_count:,} |")
+          print(f'| **Total** | | | **{total_files}** | **{total_bytes:,}** |')
+          PY
+
+      - name: Deploy static assets
+        id: deploy
+        if: >-
+          steps.build.outputs.skip != 'true' && env.HAS_CF == 'true' &&
+          env.HAS_CF_ACCOUNT == 'true' && (github.event_name != 'workflow_dispatch' || inputs.deploy)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.168.0 deploy
+
+      - name: Verify deployed layers
+        if: steps.deploy.outcome == 'success'
+        env:
+          RUN_ID: ${{ steps.build.outputs.run_id }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from time import time_ns
+
+          base = os.environ['LAYERS_BASE_URL'].rstrip('/')
+          run_id = os.environ['RUN_ID']
+          cache_bust = time_ns()
+
+          with TemporaryDirectory() as scratch:
+              response_path = Path(scratch) / 'response'
+
+              def fetch(path):
+                  result = subprocess.run(
+                      ['curl', '--fail', '--silent', '--show-error', '--retry', '4',
+                       '--retry-all-errors', '--retry-max-time', '30', '--max-time', '30',
+                       '--header', 'Origin: https://example.invalid',
+                       '--output', str(response_path), '--write-out',
+                       '%{http_code}\n%header{access-control-allow-origin}\n',
+                       f'{base}/{path}?smoke={cache_bust}'],
+                      check=True, stdout=subprocess.PIPE, text=True,
+                  )
+                  if result.stdout.splitlines() != ['200', '*']:
+                      raise SystemExit(f'{path} did not return HTTP 200 and wildcard CORS')
+                  return response_path.read_bytes()
+
+              manifest = json.loads(fetch('v1/manifest.json'))
+              index_path = f'v1/gfs/{run_id}/index.json'
+              if not any(run['id'] == run_id and run['index'] == index_path
+                         for run in manifest['models']['gfs']['runs']):
+                  raise SystemExit(f'Manifest is missing run {run_id}')
+              index = json.loads(fetch(index_path))
+              for product in ('wind', 'wx'):
+                  for tile in ('4_1', '1_1'):
+                      path = f'v1/gfs/{run_id}/{product}/{tile}.webp'
+                      actual = len(fetch(path))
+                      expected = index['files'][product][tile]
+                      if actual != expected:
+                          raise SystemExit(f'{path} has {actual} bytes, expected {expected}')
+                      print(f'{path} OK ({actual} bytes)')
+          PY
+
+      - name: Note missing deployment credentials
+        if: steps.build.outputs.skip != 'true' && (env.HAS_CF != 'true' || env.HAS_CF_ACCOUNT != 'true')
+        run: |
+          if [[ "$HAS_CF" != true ]]; then
+            echo 'deploy skipped: no CLOUDFLARE_API_TOKEN' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'deploy skipped: no CLOUDFLARE_ACCOUNT_ID' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload weather layers artifact
+        if: steps.build.outputs.skip != 'true' && (env.HAS_CF != 'true' || env.HAS_CF_ACCOUNT != 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: weather-layers
+          path: public/
+          retention-days: 2
+          if-no-files-found: error
