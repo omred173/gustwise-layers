@@ -2,7 +2,10 @@ name: Weather layers
 
 on:
   schedule:
-    - cron: '50 5,11,17,23 * * *'
+    # GFS runs 00/06/12/18Z land on Open-Meteo ~5-5.5 h later. GitHub drops or delays many
+    # scheduled runs (only ~2 of the old 4 daily slots fired), so poll every 30 min; the cheap
+    # `probe` job skips the build unless a completed run is newer than the live manifest.
+    - cron: '20,50 * * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -26,7 +29,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    env:
+      LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd-7cf.workers.dev' }}
+    steps:
+      - name: Is a newer completed GFS run available?
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys, time, urllib.request
+          def get(url):
+              req = urllib.request.Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'gustwise-layers-probe'})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.load(r)
+          if os.environ['EVENT'] != 'schedule':
+              print('build=true'); sys.exit()
+          try:
+              src = 'https://openmeteo.s3.amazonaws.com/data_spatial'
+              meta = [get(f'{src}/{g}/latest.json') for g in ('ncep_gfs013', 'ncep_gfs025')]
+              refs = {m.get('reference_time') for m in meta}
+              if not all(m.get('completed') is True for m in meta) or len(refs) != 1:
+                  print('build=false', file=sys.stderr); print('build=false'); sys.exit()
+              run_id = refs.pop()[:13].replace('-', '').replace('T', '')
+              live = get(os.environ['LAYERS_BASE_URL'].rstrip('/') + f'/v1/manifest.json?probe={time.time_ns()}')
+              ids = [r['id'] for r in live.get('models', {}).get('gfs', {}).get('runs', [])]
+              build = run_id not in ids
+              print(f'source {run_id}, live {ids}, build={build}', file=sys.stderr)
+              print(f'build={str(build).lower()}')
+          except Exception as error:  # fail open: the build job re-checks everything itself
+              print(f'probe error {error!r}; building', file=sys.stderr)
+              print('build=true')
+          PY
+
   layers:
+    needs: probe
+    if: needs.probe.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
