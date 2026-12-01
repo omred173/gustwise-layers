@@ -2,10 +2,9 @@ name: Weather layers
 
 on:
   schedule:
-    # GFS runs 00/06/12/18Z land on Open-Meteo ~5-5.5 h later. GitHub drops or delays many
-    # scheduled runs (only ~2 of the old 4 daily slots fired), so poll every 30 min; the cheap
-    # `probe` job skips the build unless a completed run is newer than the live manifest.
-    - cron: '20,50 * * * *'
+    # Cloudflare Cron is the primary trigger. These backup slots run 5 h 50 min
+    # after the 00/06/12/18Z GFS cycles, near their expected arrival on Open-Meteo.
+    - cron: "50 5,11,17,23 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -35,7 +34,7 @@ jobs:
     outputs:
       build: ${{ steps.check.outputs.build }}
     env:
-      LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd-7cf.workers.dev' }}
+      LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd173.workers.dev' }}
     steps:
       - name: Is a newer completed GFS run available?
         id: check
@@ -75,7 +74,7 @@ jobs:
     env:
       HAS_CF: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
       HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
-      LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd-7cf.workers.dev' }}
+      LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd173.workers.dev' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

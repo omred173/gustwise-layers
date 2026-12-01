@@ -1,0 +1,16 @@
+{
+  "name": "gustwise-layers-cron",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node test/probe.test.ts",
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "wrangler": "4.168.0"
+  }
+}
