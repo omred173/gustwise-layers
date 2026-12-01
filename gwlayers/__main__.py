@@ -8,7 +8,7 @@ from .models import MODELS
 from .source import BuildError, parse_time
 
 
-PREVIOUS_BASE = "https://gustwise-layers.omerd-7cf.workers.dev"
+PREVIOUS_BASE = "https://gustwise-layers.omerd173.workers.dev"
 
 
 def _options():

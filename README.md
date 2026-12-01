@@ -45,11 +45,26 @@ Tile atlases and run indexes are cached as immutable for one year. The manifest 
 
 ## Builds and deployment
 
-The workflow checks for runs at 05:50, 11:50, 17:50, and 23:50 UTC. It can also run on demand. The build skips a run already listed in the live manifest by default. Use `--rebuild` or the workflow's `rebuild` input to build and republish it under the same run ID. Use `--force` to allow a run more than 18 hours old.
+Cloudflare Cron triggers `gustwise-layers-cron` every 30 minutes (`20,50 * * * *` UTC). The Worker checks Open-Meteo and the live manifest at `https://gustwise-layers.omerd173.workers.dev`. When both GFS grids report the same completed run and the manifest does not list it, the Worker dispatches the `Weather layers` workflow. Probe failures skip dispatch. A GitHub HTTP 422 response is recorded as a non-fatal skip.
+
+GitHub Actions builds and publishes the layers. Use `workflow_dispatch` for manual runs. The GitHub schedule at 05:50, 11:50, 17:50, and 23:50 UTC is a backup. The build skips a run already listed in the live manifest by default. Use `--rebuild` or the workflow's `rebuild` input to build and republish it under the same run ID. Use `--force` to allow a run more than 18 hours old.
 
 Each deployment replaces the full assets directory. The build carries forward the newest other live run after verifying every file against its index. If verification or download fails, the build publishes the new run alone. The manifest retains up to two runs. `LAYERS_BASE_URL` or `--previous-base` selects the live origin used for this check. `--no-previous` disables live lookups.
 
 The intended deployment uses free GitHub Actions on a public repository and Cloudflare Workers Static Assets on `workers.dev`. It uses no R2 or KV. The workflow deploys when enabled and configured with Cloudflare credentials. If the deployment token is absent, it uploads the built assets as a two-day artifact.
+
+### Deploy the cron Worker
+
+With Cloudflare credentials in the environment, run these commands from the repository root. For `GITHUB_DISPATCH_TOKEN`, use a fine-grained GitHub personal access token limited to `omred173/gustwise-layers` with only **Actions: write**.
+
+```sh
+npx wrangler@4.168.0 deploy --config cron/wrangler.jsonc
+npx wrangler@4.168.0 secret put GITHUB_DISPATCH_TOKEN --config cron/wrangler.jsonc
+```
+
+**Warning:** Running `npx wrangler deploy` from the repository root without `--config` would publish the empty local `public/` tree to the `gustwise-layers` assets Worker and wipe the live tiles.
+
+To roll back the trigger, set `"crons": []` under `triggers` in `cron/wrangler.jsonc` and redeploy the **cron** Worker (`gustwise-layers-cron`) using the deploy command above. Omitting `triggers.crons` leaves the existing schedule in place.
 
 ## Local build
 

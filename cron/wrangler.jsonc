@@ -1,0 +1,16 @@
+{
+  "name": "gustwise-layers-cron",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": true,
+  "triggers": {
+    "crons": ["20,50 * * * *"]
+  },
+  "vars": {
+    "LAYERS_BASE_URL": "https://gustwise-layers.omerd173.workers.dev",
+    "GITHUB_REPO": "omred173/gustwise-layers",
+    "GITHUB_WORKFLOW": "layers.yml",
+    "GITHUB_REF": "main"
+  }
+}
