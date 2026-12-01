@@ -3,7 +3,6 @@ import logging
 import os
 from pathlib import Path
 
-from .build import build
 from .models import MODELS
 from .source import BuildError, parse_time
 
@@ -29,7 +28,31 @@ def _options():
     cpu_count = getattr(os, "process_cpu_count", os.cpu_count)
     command.add_argument("--workers", type=int, default=cpu_count() or 1)
     command.add_argument("--webp-method", type=int, choices=range(7), default=6)
+
+    radar = commands.add_parser("build-radar-us", help="Build observed NOAA MRMS CONUS tile atlases")
+    radar.add_argument("--out", type=Path, default=Path("public"))
+    radar.add_argument("--source-root", type=Path, help="Local directory containing timestamped MRMS .grib2.gz files")
+    radar.add_argument("--at", metavar="ISO_TIME", help="Use a past UTC selection time for replaying a local window")
+    previous_radar = radar.add_mutually_exclusive_group()
+    previous_radar.add_argument("--previous-base", help="Origin from which to retain the current radar snapshot")
+    previous_radar.add_argument("--no-previous", action="store_true", help="Skip fetching the previous snapshot over HTTP")
+    radar.add_argument("--workers", type=int, default=min(4, cpu_count() or 1))
+    radar.add_argument("--webp-method", type=int, choices=range(7), default=1)
+
     args = parser.parse_args()
+    if args.command == "build-radar-us":
+        if args.workers < 1:
+            parser.error("--workers must be positive")
+        if args.source_root is not None and not args.source_root.is_dir():
+            parser.error("--source-root must be an existing directory")
+        if args.at:
+            try:
+                args.at = parse_time(args.at)
+            except ValueError as error:
+                parser.error(str(error))
+        if not args.previous_base and not args.no_previous and args.source_root is None:
+            args.previous_base = os.getenv("LAYERS_BASE_URL") or PREVIOUS_BASE
+        return args
     if args.workers < 1 or args.hours < 0:
         parser.error("--workers must be positive and --hours must be nonnegative")
     if args.frames:
@@ -73,7 +96,14 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     args = _options()
     try:
-        run_id, timings = build(args)
+        if args.command == "build-radar-us":
+            from .radar import build_radar
+
+            run_id, timings = build_radar(args)
+        else:
+            from .build import build
+
+            run_id, timings = build(args)
     except (BuildError, OSError, ValueError, KeyError, OverflowError, AssertionError) as error:
         logging.error("%s", error)
         return 1

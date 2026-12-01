@@ -43,6 +43,41 @@ Opacity uses the ordered `[value, opacity]` pairs in `alpha.points`. Transform t
 
 Tile atlases and run indexes are cached as immutable for one year. The manifest and scales have a five-minute cache lifetime.
 
+## US observed rain radar
+
+The radar build uses NOAA MRMS `MergedReflectivityQCComposite` GRIB2 observations from the anonymous [NOAA NODD bucket](https://registry.opendata.aws/noaa-mrms-pds/). The object prefix is `CONUS/MergedReflectivityQCComposite_00.50/YYYYMMDD/`. NOAA also lists the product on its [MRMS HTTP feed](https://mrms.ncep.noaa.gov/2D/MergedReflectivityQCComposite/).
+
+| Path | Contents |
+| --- | --- |
+| `/v1/radar-us/manifest.json` | Up to two snapshots, newest first, with index paths and exact latest observation times |
+| `/v1/radar-us/scales.json` | dBZ stops, display alpha, and channel encoding |
+| `/v1/radar-us/<id>/index.json` | `observed` snapshot with `noForecast: true`, timestamps, layout, grid, coverage, encoding, attribution, scale, and atlas byte sizes |
+| `/v1/radar-us/<id>/radar/<tx>_<ty>.webp` | Lossless RGB radar atlas for that tile |
+
+The UTC snapshot ID is the latest observation's `YYYYMMDDHHMM`. Its seconds are retained in the index and manifest. Each snapshot samples the earliest available observation within each of the last twelve ten-minute UTC bins, including the current partial bin. Empty bins and unreadable historical frames are omitted from the index and have no atlas cell. Use the actual timestamps to place cells on a timeline. An unreadable latest selected frame aborts the build before publication. A newer source file in the same previously published bin does not create another snapshot.
+
+The coverage bbox is 130°W–60°W and 20°N–55°N, aligned to the NOAA CONUS grid. The seven-by-four matrix is indexed east and south from 130°W, 55°N. Each 10° tile has 501 × 501 inclusive nodes at 0.02°. Padding south of 20° has no coverage. Nearest-neighbour sampling from the native 0.01° grid preserves the coverage boundary and avoids mixing sentinel values with valid echoes. This trades spatial detail for smaller build and download costs. A full twelve-frame atlas has four columns and three rows, or 2004 × 1503 pixels.
+
+Check G before decoding R. G=0 means no coverage and G=255 means coverage. Inside coverage, R=0 is no echo or a return removed by quality control. A measured echo uses R=1–255 and decodes as `110 × R / 255 − 30` dBZ with saturation at the ends. B is unused. The product-specific NOAA flags are −999 for no coverage and −99 for missing return inside coverage. Rendering keeps both conditions transparent, plus reflectivity below the first dBZ stop. The scales give the palette and display opacity. [NOAA operational GRIB2 tables](https://www.nssl.noaa.gov/projects/mrms/operational/tables.php), [MRMS observation guide](https://vlab.noaa.gov/documents/96675/0/MRMS_ALL.pdf/e410f6ce-7833-b434-e342-fec3a577c35f?t=1696004704287#page=13)
+
+Radar metadata at the two unversioned URLs uses a three-minute cache lifetime. The existing immutable index and WebP header rules match the radar URLs because [Workers `_headers` placeholders](https://developers.cloudflare.com/workers/static-assets/headers/#placeholders) consume one slash-delimited segment per name.
+
+```sh
+python -m pip install -r requirements-dev.txt -r requirements-radar.txt
+python -m gwlayers build-radar-us --out public
+python -m pytest -q
+```
+
+The command writes only `public/v1/radar-us/` and checks the published radar manifest for retention. Use `--previous-base` to override the origin or `--no-previous` to skip that network lookup. For an offline replay, use `--source-root ./fixtures/radar --at 2024-12-01T00:01:00Z` with timestamped MRMS `.grib2.gz` files anywhere under that directory. A local replay retains the prior local snapshot automatically and uses HTTP only if `--previous-base` is supplied.
+
+### Radar workflow and future trigger
+
+`radar-us.yml` runs by manual dispatch in its own concurrency group and produces a two-day artifact. The assets-only Workers deployment replaces the complete directory. Before enabling radar publishing, compose the current GFS and radar trees in a shared publication step, or route the two trees to separately managed storage on the same origin. A radar-only artifact would replace GFS assets in a whole-directory deploy, and the current GFS build would replace radar assets on its next deployment.
+
+A separate, later-approved probe can run every ten minutes. List the newest MRMS bin by UTC date prefix and compare it with the first radar `snapshots` entry. Dispatch `radar-us.yml` only for a later bin, skipping failed source listings or invalid manifests. Deduplicate an already-dispatched bin while its build or publication is pending. The token can be reused if it already grants Actions write access to this repository. The GFS probe and its `20,50 * * * *` schedule are independent.
+
+At ten-minute cadence, up to 4,320 builds in a 30-day month would use up to 8,640 runner minutes at two minutes per build, plus any setup and publication overhead. The probe runs outside Actions and skips bins without new data. Time a real twelve-frame job before enabling recurring dispatch. If the sustained build time exceeds two minutes, use incremental frame processing or consider a 20-minute publish cadence. At the same per-build cost, the latter would use up to 4,320 runner minutes per 30 days.
+
 ## Builds and deployment
 
 Cloudflare Cron triggers `gustwise-layers-cron` every 30 minutes (`20,50 * * * *` UTC). The Worker checks Open-Meteo and the live manifest at `https://gustwise-layers.omerd173.workers.dev`. When both GFS grids report the same completed run and the manifest does not list it, the Worker dispatches the `Weather layers` workflow. Probe failures skip dispatch. A GitHub HTTP 422 response is recorded as a non-fatal skip.
@@ -95,7 +130,8 @@ Run the tests with `python -m pytest -q` after installing `requirements-dev.txt`
 - NOAA Global Forecast System (GFS) is a U.S. government data product with no use restrictions. Use of the data does not imply NOAA endorsement.
 - The GFS inputs are provided by Open-Meteo open-data under CC BY 4.0. GustWise modifies them by regridding, quantising, and encoding them into tile atlases. [CC BY 4.0 licence](https://creativecommons.org/licenses/by/4.0/)
 - ECMWF IFS data will be attributed to ECMWF under CC BY 4.0 when enabled. DWD ICON data will be attributed to Deutscher Wetterdienst when enabled.
+- NOAA Multi-Radar/Multi-Sensor (MRMS) data via NODD, processed by GustWise. Use of NOAA data does not imply NOAA endorsement. [NOAA NODD terms](https://registry.opendata.aws/noaa-mrms-pds/)
 
-Generated data is published under CC BY 4.0 with the attribution “NOAA GFS via Open-Meteo open-data, processed by GustWise.” The processing code is GPL-2.0-only because it links against `omfiles`. [Code licence](LICENSE)
+Generated GFS data is published under CC BY 4.0 with the attribution “NOAA GFS via Open-Meteo open-data, processed by GustWise.” The processing code is GPL-2.0-only because it links against `omfiles`. [Code licence](LICENSE)
 
 Forecasts are model guidance, not an official aviation briefing.

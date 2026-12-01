@@ -15,3 +15,9 @@
 
 /v1/scales.json
   Cache-Control: public, max-age=300
+
+/v1/radar-us/manifest.json
+  Cache-Control: public, max-age=180
+
+/v1/radar-us/scales.json
+  Cache-Control: public, max-age=180
