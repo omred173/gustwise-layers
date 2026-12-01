@@ -1,5 +1,6 @@
 import json
 import sys
+from datetime import UTC, datetime
 
 import pytest
 import requests
@@ -71,8 +72,10 @@ def live_assets(*runs):
             "files": files,
             "products": products,
         }
-        assets[run["index"]] = json.dumps(index).encode()
-        index_dir = run["index"].removesuffix("/index.json")
+        if "revision" in run:
+            index["revision"] = run["revision"]
+        index_dir = retention.run_directory(MODEL, run)
+        assets[f"{index_dir}/index.json"] = json.dumps(index).encode()
         for product in products:
             for coordinate in tiles:
                 assets[f"{index_dir}/{product}/{coordinate}.webp"] = b"tile"
@@ -101,17 +104,32 @@ def test_manifest_order_and_idempotence(monkeypatch):
     assert only_one["models"][MODEL]["runs"] == [NEW]
 
 
-def test_carry_forward_only_newest_other_run(monkeypatch, tmp_path):
-    assets = live_assets(NEW, OLDER, PREVIOUS)
+@pytest.mark.parametrize("revised", [False, True])
+def test_carry_forward_only_newest_other_run(monkeypatch, tmp_path, revised):
+    expected = PREVIOUS
+    if revised:
+        inputs = tmp_path / "inputs"
+        legacy = live_assets(PREVIOUS)
+        prefix = f"v1/{MODEL}/{PREVIOUS['id']}/"
+        for relative, content in legacy.items():
+            if relative.startswith(prefix):
+                path = inputs / relative.removeprefix(prefix)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+        index = json.loads(legacy[PREVIOUS["index"]])
+        expected = {**PREVIOUS, "revision": retention.run_revision(inputs, index)}
+    assets = live_assets(NEW, OLDER, expected)
     http = FakeHTTP(assets)
     monkeypatch.setattr(retention.requests, "Session", lambda: http)
     live = retention.fetch_live_manifest(BASE)
-    previous = retention.fetch_previous(BASE, live, MODEL, NEW["id"], tmp_path)
-    assert previous == PREVIOUS
-    local_files = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert retention.already_published(live, MODEL, expected["id"])
+    staged = tmp_path / "staged"
+    previous = retention.fetch_previous(BASE, live, MODEL, NEW["id"], staged)
+    assert previous == expected
+    local_files = [path for path in staged.rglob("*") if path.is_file()]
     assert len(local_files) == 65
     for path in local_files:
-        assert path.read_bytes() == assets[f"v1/{path.relative_to(tmp_path).as_posix()}"]
+        assert path.read_bytes() == assets[f"v1/{path.relative_to(staged).as_posix()}"]
     assert len(http.urls) == 66
     assert not any(NEW["id"] in url or OLDER["id"] in url for url in http.urls)
 
@@ -129,13 +147,21 @@ def test_cli_rebuild_replaces_live_run_and_keeps_previous(monkeypatch, tmp_path)
             "valid_times": [frame], "variables": list(grid.fields.values()),
         }))
 
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 25, 9, tzinfo=UTC).astimezone(tz)
+
+    payload = b"initial"
+
     def write_run(_workspace, run_dir, *_args):
         tile = run_dir / "wind/0_0.webp"
         tile.parent.mkdir(parents=True)
-        size = tile.write_bytes(b"rebuilt")
+        size = tile.write_bytes(payload)
         return {"wind": {"0_0": size}}, {"frames": {frame: 0}, "frames_wall": 0, "atlases_wall": 0}
 
     monkeypatch.setattr("gwlayers.build._write_run", write_run)
+    monkeypatch.setattr("gwlayers.build.datetime", FixedClock)
     out = tmp_path / "public"
     output = tmp_path / "github-output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
@@ -146,14 +172,51 @@ def test_cli_rebuild_replaces_live_run_and_keeps_previous(monkeypatch, tmp_path)
 
     assert main() == 0
     assert {"skip=false", f"run_id={NEW['id']}"} <= set(output.read_text().splitlines())
-    rebuilt = retention.run_record(MODEL, NEW["id"], NEW["run"], [frame])
-    manifest = json.loads((out / "v1/manifest.json").read_text())
+    manifest_path = out / "v1/manifest.json"
+    initial_manifest = json.loads(manifest_path.read_text())
+    initial = initial_manifest["models"][MODEL]["runs"][0]
+    initial_path = retention.run_directory(MODEL, initial)
+    assert (out / initial_path / "wind/0_0.webp").read_bytes() == b"initial"
+    assert initial["index"] == NEW["index"]
+    assert not (out / initial["index"]).exists()
+
+    assets["v1/manifest.json"] = manifest_path.read_bytes()
+    http.urls.clear()
+    payload = b"rebuilt"  # Same byte count and index metadata, different bytes.
+    assert main() == 0
+    manifest = json.loads(manifest_path.read_text())
+    rebuilt = manifest["models"][MODEL]["runs"][0]
+    assert manifest["updated"] == initial_manifest["updated"]
+    assert rebuilt == retention.run_record(MODEL, NEW["id"], NEW["run"], [frame], rebuilt["revision"])
+    rebuilt_path = retention.run_directory(MODEL, rebuilt)
+    assert rebuilt_path != initial_path
     assert manifest["models"][MODEL]["runs"] == [rebuilt, PREVIOUS]
-    rebuilt_index = out / rebuilt["index"]
+    rebuilt_index = out / rebuilt_path / "index.json"
+    assert json.loads(rebuilt_index.read_text())["revision"] == rebuilt["revision"]
     assert json.loads(rebuilt_index.read_text())["frames"] == [frame]
     assert (rebuilt_index.parent / "wind/0_0.webp").read_bytes() == b"rebuilt"
     assert (out / PREVIOUS["index"]).read_bytes() == assets[PREVIOUS["index"]]
     assert not any(NEW["id"] in url for url in http.urls)
+
+    assert main() == 0
+    assert json.loads(manifest_path.read_text()) == manifest
+    assets["v1/manifest.json"] = manifest_path.read_bytes()
+    http.urls.clear()
+    monkeypatch.setattr(sys, "argv", sys.argv[:-1])
+    assert main() == 0
+    assert "skip=true" in output.read_text()
+    assert http.urls == [f"{BASE}/v1/manifest.json"]
+
+
+def test_invalid_revision_is_not_fetched(monkeypatch, tmp_path):
+    assets = live_assets(PREVIOUS)
+    manifest = json.loads(assets["v1/manifest.json"])
+    manifest["models"][MODEL]["runs"][0]["revision"] = "../index.json"
+    http = FakeHTTP(assets)
+    monkeypatch.setattr(retention.requests, "Session", lambda: http)
+    assert not retention.already_published(manifest, MODEL, PREVIOUS["id"])
+    assert retention.fetch_previous(BASE, manifest, MODEL, NEW["id"], tmp_path) is None
+    assert http.urls == []
 
 
 @pytest.mark.parametrize("asset", [None, b"bad", b"too long"])

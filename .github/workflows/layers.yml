@@ -115,6 +115,7 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from gwlayers.retention import run_directory
 
           public = Path('public')
           manifest = json.loads((public / 'v1/manifest.json').read_text(encoding='utf-8'))
@@ -124,7 +125,7 @@ jobs:
           total_files = total_bytes = 0
           for model, metadata in manifest['models'].items():
               for run in metadata['runs']:
-                  index = json.loads((public / run['index']).read_text(encoding='utf-8'))
+                  index = json.loads((public / run_directory(model, run) / 'index.json').read_text(encoding='utf-8'))
                   for product, sizes in index['files'].items():
                       files, byte_count = len(sizes), sum(sizes.values())
                       total_files += files
@@ -157,16 +158,19 @@ jobs:
           from pathlib import Path
           from tempfile import TemporaryDirectory
           from time import monotonic, sleep, time_ns
+          from gwlayers.retention import run_directory
 
           base = os.environ['LAYERS_BASE_URL'].rstrip('/')
           run_id = os.environ['RUN_ID']
-          index_path = f'v1/gfs/{run_id}/index.json'
+          local_manifest = json.loads(Path('public/v1/manifest.json').read_bytes())
+          expected_run = next(run for run in local_manifest['models']['gfs']['runs'] if run['id'] == run_id)
+          directory = run_directory('gfs', expected_run)
           started = monotonic()
 
           with TemporaryDirectory() as scratch:
               response_path = Path(scratch) / 'response'
 
-              def fetch(path, validate):
+              def fetch(path, validate, *, bust=False):
                   url_started = monotonic()
                   deadline = url_started + 180
                   delay = 1
@@ -180,7 +184,7 @@ jobs:
                                '--header', 'Origin: https://example.invalid',
                                '--output', str(response_path), '--write-out',
                                '%{http_code}\n%header{access-control-allow-origin}\n',
-                               f'{base}/{path}?smoke={time_ns()}'],
+                               f'{base}/{path}' + (f'?smoke={time_ns()}' if bust else '')],
                               stdout=subprocess.PIPE, text=True, timeout=min(15, remaining),
                           )
                           if result.returncode:
@@ -213,14 +217,20 @@ jobs:
               def check_manifest(response):
                   manifest = json.loads(response)
                   runs = manifest.get('models', {}).get('gfs', {}).get('runs', [])
-                  if not any(run['id'] == run_id and run['index'] == index_path for run in runs):
-                      raise ValueError(f'manifest is missing run {run_id}')
+                  if expected_run not in runs:
+                      raise ValueError(f'manifest is missing the expected publication of run {run_id}')
 
-              fetch('v1/manifest.json', check_manifest)
-              index = fetch(index_path, json.loads)
+              def check_index(response):
+                  index = json.loads(response)
+                  if index.get('revision') != expected_run.get('revision'):
+                      raise ValueError('index revision does not match the built run')
+                  return index
+
+              fetch('v1/manifest.json', check_manifest, bust=True)
+              index = fetch(f'{directory}/index.json', check_index)
               for product in ('wind', 'wx'):
                   for tile in ('4_1', '1_1'):
-                      path = f'v1/gfs/{run_id}/{product}/{tile}.webp'
+                      path = f'{directory}/{product}/{tile}.webp'
                       expected = index['files'][product][tile]
 
                       def check_tile(response):

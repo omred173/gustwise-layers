@@ -1,8 +1,10 @@
 """Copy a complete live run into the next deployment."""
 
+import json
 import logging
 import re
 from datetime import datetime, timezone
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,10 +18,11 @@ LOG = logging.getLogger(__name__)
 TIMEOUT = (5, 30)
 SCHEMA_VERSION = 1
 RETENTION = 2
+REVISION = re.compile(r"[0-9a-f]{16}")
 
 
-def run_record(model: str, run_id: str, run: str, frames: list[str]) -> dict:
-    return {
+def run_record(model: str, run_id: str, run: str, frames: list[str], revision: str | None = None) -> dict:
+    record = {
         "id": run_id,
         "run": run,
         "frames_first": frames[0],
@@ -27,6 +30,42 @@ def run_record(model: str, run_id: str, run: str, frames: list[str]) -> dict:
         "frame_count": len(frames),
         "index": f"v1/{model}/{run_id}/index.json",
     }
+    if revision is not None:
+        record["revision"] = revision
+        _revision(record)
+    return record
+
+
+def _revision(record: dict) -> str | None:
+    if "revision" not in record:
+        return None
+    value = record["revision"]
+    if not isinstance(value, str) or REVISION.fullmatch(value) is None:
+        raise ValueError("Invalid GFS run revision")
+    return value
+
+
+def run_directory(model: str, record: dict) -> str:
+    """Resolve the asset directory for a schema-1 run record."""
+    run_id = record.get("id")
+    if not _valid_id(run_id):
+        raise ValueError("Invalid GFS run ID")
+    directory = f"v1/{model}/{run_id}"
+    if record.get("index") != f"{directory}/index.json":
+        raise ValueError("Invalid GFS index path")
+    revision = _revision(record)
+    return f"{directory}/{revision}" if revision is not None else directory
+
+
+def run_revision(directory: Path, index: dict) -> str:
+    """Hash canonical index metadata followed by fixed-length tile digests in path order."""
+    payload = {key: value for key, value in index.items() if key != "revision"}
+    digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    for product, tiles in sorted(payload["files"].items()):
+        for coordinate in sorted(tiles):
+            with (directory / product / f"{coordinate}.webp").open("rb") as tile:
+                digest.update(file_digest(tile, "sha256").digest())
+    return digest.hexdigest()[:16]
 
 
 def build_manifest(
@@ -88,10 +127,15 @@ def _live_runs(manifest: dict | None, model: str) -> list[dict]:
 
 
 def already_published(manifest: dict | None, model: str, run_id: str) -> bool:
-    return any(
-        entry["id"] == run_id and entry.get("index") == f"v1/{model}/{run_id}/index.json"
-        for entry in _live_runs(manifest, model)
-    )
+    for entry in _live_runs(manifest, model):
+        if entry["id"] != run_id:
+            continue
+        try:
+            run_directory(model, entry)
+        except ValueError:
+            continue
+        return True
+    return False
 
 
 def _utc_time(value: object) -> datetime:
@@ -133,7 +177,7 @@ def _validate_index(index: object, model: str, run_id: str) -> tuple[dict, dict]
         if any(type(size) is not int or size <= 0 for size in tiles.values()):
             raise ValueError("run index must supply positive byte counts")
 
-    return run_record(model, run_id, run, frames), files
+    return run_record(model, run_id, run, frames, _revision(index)), files
 
 
 def _download_tile(http: requests.Session, url: str, target: Path, expected: int) -> None:
@@ -165,27 +209,32 @@ def fetch_previous(
     if previous is None:
         return None
     previous_id = previous["id"]
-    relative = f"v1/{model}/{previous_id}"
-    index_path = f"{relative}/index.json"
     model_dir = target_version_dir / model
     try:
-        if previous.get("index") != index_path:
-            raise ValueError("live manifest has an unexpected run index path")
+        relative = run_directory(model, previous)
+        index_path = f"{relative}/index.json"
+        revision = previous.get("revision")
         model_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".previous-", dir=model_dir) as temporary:
-            staged = Path(temporary) / previous_id
-            staged.mkdir()
+            staged_run = Path(temporary) / previous_id
+            staged = staged_run / revision if revision is not None else staged_run
+            staged.mkdir(parents=True)
             with requests.Session() as http:
                 response = http.get(_asset_url(base_url, index_path), timeout=TIMEOUT)
                 response.raise_for_status()
-                record, files = _validate_index(response.json(), model, previous_id)
+                index = response.json()
+                record, files = _validate_index(index, model, previous_id)
+                if record.get("revision") != revision:
+                    raise ValueError("Run index revision does not match the manifest")
                 (staged / "index.json").write_bytes(response.content)
                 for product, tiles in files.items():
                     (staged / product).mkdir()
                     for coordinate, size in tiles.items():
                         tile = f"{product}/{coordinate}.webp"
                         _download_tile(http, _asset_url(base_url, f"{relative}/{tile}"), staged / tile, size)
-            staged.rename(model_dir / previous_id)
+            if revision is not None and run_revision(staged, index) != revision:
+                raise ValueError("Retained assets do not match the GFS run revision")
+            staged_run.rename(model_dir / previous_id)
         return record
     except (requests.RequestException, ValueError, OSError) as error:
         detail = str(error) if type(error) is ValueError else type(error).__name__

@@ -16,7 +16,7 @@ from .grid import GRID, atlas_layout
 from .models import MODELS
 from .radar import CHANNELS, RETENTION, SCALE, SCHEMA, US_SPEC, _previous_snapshots, _retained_index
 from .retention import RETENTION as GFS_RETENTION, SCHEMA_VERSION as GFS_SCHEMA
-from .retention import TIMEOUT, _asset_url, _download_tile, _utc_time, _valid_id, _validate_index
+from .retention import TIMEOUT, _asset_url, _download_tile, _utc_time, _valid_id, _validate_index, run_directory, run_revision
 from .scales import SCALES
 from .source import BuildError
 
@@ -97,11 +97,8 @@ def _stage_gfs(source, staging, http):
         raise ValueError("GFS scales do not match the v1 producer")
 
     for record in records:
-        directory = f"v1/gfs/{record['id']}"
-        relative = f"{directory}/index.json"
-        if record.get("index") != relative:
-            raise ValueError("Invalid GFS index path")
-        index = _stage_json(source, relative, staging, http)
+        directory = run_directory("gfs", record)
+        index = _stage_json(source, f"{directory}/index.json", staging, http)
         expected_record, files = _validate_index(index, "gfs", record["id"])
         layout = atlas_layout(expected_record["frame_count"])
         if (
@@ -110,6 +107,8 @@ def _stage_gfs(source, staging, http):
         ):
             raise ValueError(f"Invalid GFS index for {record['id']}")
         _stage_tiles(source, directory, files, layout, staging, http)
+        if "revision" in record and run_revision(staging / directory, index) != record["revision"]:
+            raise ValueError(f"GFS assets do not match the revision for {record['id']}")
 
 
 def _stage_radar(source, spec, staging, http):

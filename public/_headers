@@ -3,11 +3,17 @@
   Access-Control-Allow-Methods: GET, HEAD, OPTIONS
   X-Content-Type-Options: nosniff
 
-# Cloudflare allows one wildcard per rule. Placeholders match directory segments.
-/v1/:model/:run/:product/*.webp
+# Single-segment placeholders keep legacy and revisioned atlas rules disjoint.
+/v1/:model/:run/:product/:tile.webp
   Cache-Control: public, max-age=31536000, immutable
 
 /v1/:model/:run/index.json
+  Cache-Control: public, max-age=31536000, immutable
+
+/v1/gfs/:run/:revision/:product/:tile.webp
+  Cache-Control: public, max-age=31536000, immutable
+
+/v1/gfs/:run/:revision/index.json
   Cache-Control: public, max-age=31536000, immutable
 
 /v1/manifest.json

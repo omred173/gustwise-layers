@@ -12,6 +12,7 @@ import pytest
 from omfiles import OmFileReader
 from PIL import Image
 
+from gwlayers.retention import run_directory
 from gwlayers.scales import SCALES
 
 
@@ -30,7 +31,10 @@ def test_static_headers():
         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
         "X-Content-Type-Options": "nosniff",
     }
-    for path in ("/v1/:model/:run/:product/*.webp", "/v1/:model/:run/index.json"):
+    for path in (
+        "/v1/:model/:run/:product/:tile.webp", "/v1/:model/:run/index.json",
+        "/v1/gfs/:run/:revision/:product/:tile.webp", "/v1/gfs/:run/:revision/index.json",
+    ):
         assert rules[path]["Cache-Control"] == "public, max-age=31536000, immutable"
     for path in ("/v1/manifest.json", "/v1/scales.json"):
         assert rules[path]["Cache-Control"] == "public, max-age=300"
@@ -99,18 +103,21 @@ def test_build_real_frames(tmp_path, fixtures_path):
     manifest = json.loads((out / "v1/manifest.json").read_text())
     runs = manifest["models"]["gfs"]["runs"]
     assert manifest["schema"] == 1 and manifest["retention"] == 2
+    revision = runs[0]["revision"]
+    assert re.fullmatch(r"[a-f0-9]{16}", revision)
     assert runs == [{
         "id": "2026112506", "run": "2026-11-25T06:00:00Z", "frames_first": FRAMES[0],
-        "frames_last": FRAMES[1], "frame_count": 2, "index": "v1/gfs/2026112506/index.json",
+        "frames_last": FRAMES[1], "frame_count": 2, "index": "v1/gfs/2026112506/index.json", "revision": revision,
     }]
-    run_dir = (out / runs[0]["index"]).parent
+    run_dir = out / run_directory("gfs", runs[0])
     index = json.loads((run_dir / "index.json").read_text())
+    assert index["revision"] == revision
     assert index["frames"] == FRAMES
     assert index["atlas"] == {"cols": 2, "rows": 1, "cell": 181}
     assert index["grid"] == {"res": 0.25, "tile_deg": 45, "node_inclusive": True, "origin": "NW"}
     assert manifest["attribution"] == index["attribution"]
     assert json.loads((out / "v1/scales.json").read_text()) == SCALES
-    assert len(list(run_dir.rglob("*.webp"))) == 64
+    assert len(list(run_dir.parent.rglob("*.webp"))) == 64
     for product in ("wind", "wx"):
         assert set(index["files"][product]) == {f"{x}_{y}" for x in range(8) for y in range(4)}
         for tile, size in index["files"][product].items():

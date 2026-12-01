@@ -12,14 +12,14 @@ Paths are relative to the published assets origin. Run IDs use `YYYYMMDDHH` in U
 | --- | --- |
 | `/v1/manifest.json` | Published runs, newest first, with links to their indexes |
 | `/v1/scales.json` | Layer decoders, display units, palettes, opacity, and legend ticks |
-| `/v1/gfs/<runId>/index.json` | Valid times, atlas dimensions, grid definition, channel encodings, and tile sizes |
-| `/v1/gfs/<runId>/<product>/<tx>_<ty>.webp` | One atlas for all frames at the given tile and product |
+| `/v1/gfs/<runId>/<revision>/index.json` | Valid times, atlas dimensions, grid definition, channel encodings, and tile sizes |
+| `/v1/gfs/<runId>/<revision>/<product>/<tx>_<ty>.webp` | One atlas for all frames at the given tile and product |
 
 Each tile spans 45° by 45° and contains 181 × 181 nodes at 0.25° spacing, including both edges. Tile `tx` runs east from 0 to 7 and `ty` runs south from 0 to 3. The northwest node is at latitude `90 - 45 × ty` and longitude `-180 + 45 × tx`. Adjacent tiles carry identical shared-edge nodes, including across ±180° longitude.
 
 ## Reading the atlases
 
-1. Fetch `manifest.json` and choose a run. Fetch the run's `index` path against the assets origin.
+1. Fetch the schema-1 manifest and choose a run. Its `index` field is always `v1/gfs/<runId>/index.json`. When the run has a `revision`, insert that 16-character lowercase hexadecimal token before `index.json` and require the same revision in the index. Fetch the original path for runs without a revision.
 2. Choose the forecast time in `frames` and a product using `scales.json`. Fetch the corresponding tile atlas.
 3. For a zero-based frame index `i`, the cell starts at pixel `x = (i % cols) × cell`, `y = floor(i / cols) × cell`. Cells are stored row-major without gaps, with `cols = ceil(sqrt(frame_count))` and `rows = ceil(frame_count / cols)`. When sampling a texture, use the original RGB byte values and keep filtering within the selected cell.
 4. Decode the channel bytes, then apply the layer's display palette and opacity rule. Decode the wind vector components before calculating wind speed.
@@ -41,7 +41,7 @@ The `decode` formulas in `scales.json` take channel bytes `r`, `g`, and `b` and 
 
 Opacity uses the ordered `[value, opacity]` pairs in `alpha.points`. Transform the decoded value and each point's value with `alpha.axis`, then interpolate linearly on that axis. `linear` uses the values directly. Rain uses the `log2(1+v)` axis. Clamp below and above the endpoints to the corresponding endpoint opacity. When `alpha.below_first` is present, use that opacity for values strictly below the first point.
 
-Tile atlases and run indexes are cached as immutable for one year. The manifest and scales have a five-minute cache lifetime.
+Fetch atlases relative to the index's directory. Tile atlases and run indexes are cached as immutable for one year. The manifest and scales have a five-minute cache lifetime. Clients need revision support to load tiles for newly built runs.
 
 ## US observed rain radar
 
@@ -117,7 +117,7 @@ Each locally supplied tree overlays the matching live tree as a unit. When input
 
 Cloudflare Cron triggers `gustwise-layers-cron` every 30 minutes (`20,50 * * * *` UTC). The Worker checks Open-Meteo and the live manifest at `https://gustwise-layers.omerd173.workers.dev`. When both GFS grids report the same completed run and the manifest does not list it, the Worker dispatches the `Weather layers` workflow. Probe failures skip dispatch. A GitHub HTTP 422 response is recorded as a non-fatal skip.
 
-GitHub Actions builds and publishes the layers. Use `workflow_dispatch` for manual runs. The GitHub schedule at 05:50, 11:50, 17:50, and 23:50 UTC is a backup. The build skips a run already listed in the live manifest by default. Use `--rebuild` or the workflow's `rebuild` input to build and republish it under the same run ID. Use `--force` to allow a run more than 18 hours old.
+GitHub Actions builds and publishes the layers. Use `workflow_dispatch` for manual runs. The GitHub schedule at 05:50, 11:50, 17:50, and 23:50 UTC is a backup. The build skips a run already listed in the live manifest by default. Use `--rebuild` or the workflow's `rebuild` input to build and republish it under the same run ID. The revision is derived from the index metadata and WebP bytes, so a repair with different content gets a new immutable path. Use `--force` to allow a run more than 18 hours old.
 
 Each deployment replaces the full assets directory. The build carries forward the newest other live run after verifying every file against its index. If verification or download fails, the build publishes the new run alone. The manifest retains up to two runs. `LAYERS_BASE_URL` or `--previous-base` selects the live origin used for this check. `--no-previous` disables live lookups.
 

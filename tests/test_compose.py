@@ -152,6 +152,22 @@ def test_compose_uses_live_for_missing_local_trees(tmp_path, monkeypatch):
     assert set(http.urls) == {f"{BASE}/{relative}" for relative in live}
 
 
+def test_compose_rejects_gfs_bytes_at_the_wrong_revision(tmp_path, monkeypatch, caplog):
+    gfs, radar_dir, out = (tmp_path / name for name in ("gfs", "radar", "public"))
+    build_gfs(monkeypatch, gfs, tmp_path / "gfs-fixture")
+    write_assets(radar_dir, {**radar_assets(radar.US_SPEC), **radar_assets(EU_SPEC)})
+    manifest = json.loads((gfs / "v1/manifest.json").read_bytes())
+    run = manifest["models"]["gfs"]["runs"][0]
+    index_path = gfs / retention.run_directory("gfs", run) / "index.json"
+    index = json.loads(index_path.read_bytes())
+    index["created"] = "2026-12-01T12:00:00Z"
+    index_path.write_bytes(metadata(index))
+
+    assert invoke(monkeypatch, out, "--from-dir", gfs, "--from-dir", radar_dir) == 1
+    assert "GFS assets do not match the revision" in caplog.text
+    assert not (out / "v1").exists()
+
+
 @pytest.mark.parametrize("problem", ["missing tree", "partial overlay", "missing tile", "invalid webp", "bad byte count", "index path"])
 def test_compose_fails_closed(tmp_path, monkeypatch, caplog, problem):
     out, inputs, partial = (tmp_path / name for name in ("public", "inputs", "partial"))

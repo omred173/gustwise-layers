@@ -14,7 +14,7 @@ from PIL import Image
 from .encoding import FIELD_POSITIONS, PRODUCTS, encode, product_metadata
 from .grid import GRID, HEIGHT, TILES_X, TILES_Y, WIDTH, atlas_layout, pack_atlas, regrid, tile_nodes
 from .models import MODELS, SOURCE
-from .retention import already_published, build_manifest, fetch_live_manifest, fetch_previous, run_record
+from .retention import already_published, build_manifest, fetch_live_manifest, fetch_previous, run_record, run_revision
 from .scales import SCALES
 from .source import BuildError, completed_run, get_frame_path, iso_time, read_metadata, select_frames
 
@@ -70,8 +70,8 @@ def _write_atlas(frame_paths, product_index, tx, ty, layout, path, method):
     return path.stat().st_size
 
 
-def _write_json(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def _write_json(path, data, *, sort_keys=False):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n", encoding="utf-8")
 
 
 def _write_run(workspace, run_dir, model_name, model, run, frames, layout, workers, method, source_root):
@@ -166,15 +166,15 @@ def build(args):
     with TemporaryDirectory(prefix=".gwlayers-", dir=args.out.parent) as temporary:
         workspace = Path(temporary)
         staged = workspace / "v1"
-        run_dir = staged / args.model / run_id
+        atlas_dir = workspace / "atlases"
         files, timings = _write_run(
-            workspace, run_dir, args.model, model, run, frames, layout, args.workers, args.webp_method, args.source_root,
+            workspace, atlas_dir, args.model, model, run, frames, layout, args.workers, args.webp_method, args.source_root,
         )
         previous_run = fetch_previous(previous_base, live_manifest, args.model, run_id, staged)
         now = datetime.now(UTC)
         _check_freshness(run, now, args.force)
         created = iso_time(now)
-        _write_json(run_dir / "index.json", {
+        index = {
             "model": args.model,
             "run": iso_time(run),
             "frames": frame_times,
@@ -185,8 +185,13 @@ def build(args):
             "source": {"url": SOURCE, "models": [grid.name for grid in model.grids]},
             "attribution": model.attribution,
             "created": created,
-        })
-        new_run = run_record(args.model, run_id, iso_time(run), frame_times)
+        }
+        revision = run_revision(atlas_dir, index)
+        _write_json(atlas_dir / "index.json", {**index, "revision": revision}, sort_keys=True)
+        new_run = run_record(args.model, run_id, iso_time(run), frame_times, revision)
+        run_dir = staged / args.model / run_id
+        run_dir.mkdir(parents=True)
+        atlas_dir.rename(run_dir / revision)
         _write_json(staged / "scales.json", SCALES)
         _write_json(staged / "manifest.json", build_manifest(args.model, new_run, previous_run, updated=created))
         _publish_version(staged, args.out / "v1", workspace / "previous-v1")
