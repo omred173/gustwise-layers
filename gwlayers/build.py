@@ -46,7 +46,13 @@ def _prepare_frame(model_name, model, run, frame, source_root, workspace, frame_
                         ) from error
                     with closing(child):
                         values = child.read_array((slice(None), slice(None))).astype(np.float32, copy=False)
-                    values = regrid(values, grid.latitude_min, grid.latitude_max)
+                    try:
+                        values = regrid(values, grid.latitude_min, grid.latitude_max)
+                    except ValueError as error:
+                        raise BuildError(
+                            f"Cannot regrid required variable {variable} for {model_name}/{grid.name} "
+                            f"frame {iso_time(frame)}: {error}"
+                        ) from error
                     output[product, :, :, channel] = encode(field, values)
         del output
     return time.perf_counter() - started

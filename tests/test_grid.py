@@ -31,6 +31,14 @@ def test_regrid_shared_nodes_and_longitude_wrap():
     np.testing.assert_array_equal(a[-1, :], south[0, :])
 
 
+@pytest.mark.parametrize("missing", [np.nan, np.inf, -np.inf])
+def test_regrid_rejects_non_finite_source_cells(missing):
+    source = np.zeros((5, 9), dtype=np.float32)
+    source[2, 4] = missing
+    with pytest.raises(ValueError, match="missing or non-finite"):
+        regrid(source, -90, 90)
+
+
 def test_atlas_layout_and_row_major_order():
     assert atlas_layout(49) == {"cols": 7, "rows": 7, "cell": 181}
     assert atlas_layout(2) == {"cols": 2, "rows": 1, "cell": 181}

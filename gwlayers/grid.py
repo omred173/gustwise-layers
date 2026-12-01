@@ -34,8 +34,9 @@ def _regrid_coordinates(shape, latitude_min, latitude_max):
 
 def regrid(values, latitude_min, latitude_max):
     """Interpolate south-to-north source rows onto inclusive northwest-origin nodes."""
+    if not np.isfinite(values).all():
+        raise ValueError("source grid contains missing or non-finite values")
     y0, y1, wy, x0, x1, wx = _regrid_coordinates(values.shape, latitude_min, latitude_max)
-    values = np.nan_to_num(values, nan=0.0)
     south = values[y0[:, None], x0] * (1 - wx) + values[y0[:, None], x1] * wx
     north = values[y1[:, None], x0] * (1 - wx) + values[y1[:, None], x1] * wx
     return south * (1 - wy) + north * wy
