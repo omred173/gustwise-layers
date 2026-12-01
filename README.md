@@ -65,18 +65,53 @@ Radar metadata at the two unversioned URLs uses a three-minute cache lifetime. T
 ```sh
 python -m pip install -r requirements-dev.txt -r requirements-radar.txt
 python -m gwlayers build-radar-us --out public
-python -m pytest -q
+python -m pytest -q tests/test_radar_us.py
 ```
 
 The command writes only `public/v1/radar-us/` and checks the published radar manifest for retention. Use `--previous-base` to override the origin or `--no-previous` to skip that network lookup. For an offline replay, use `--source-root ./fixtures/radar --at 2024-12-01T00:01:00Z` with timestamped MRMS `.grib2.gz` files anywhere under that directory. A local replay retains the prior local snapshot automatically and uses HTTP only if `--previous-base` is supplied.
 
-### Radar workflow and future trigger
+## Europe observed rain radar
 
-`radar-us.yml` runs by manual dispatch in its own concurrency group and produces a two-day artifact. The assets-only Workers deployment replaces the complete directory. Before enabling radar publishing, compose the current GFS and radar trees in a shared publication step, or route the two trees to separately managed storage on the same origin. A radar-only artifact would replace GFS assets in a whole-directory deploy, and the current GFS build would replace radar assets on its next deployment.
+`build-radar-eu` uses EUMETNET OPERA CIRRUS maximum reflectivity (`DBZH`, dBZ). It samples the earliest available five-minute observation in each of the last twelve ten-minute UTC bins. It uses ODIM HDF5, `h5py` for reading, and `pyproj` to sample the native 1 km Lambert azimuthal equal-area grid onto the same 10° tiles and 0.02° inclusive nodes as US radar. The OPERA composite polygon defines the domain. `G=0` denotes no coverage, including outside the polygon. Covered `undetect` samples have `G=255, R=0`.
 
-A separate, later-approved probe can run every ten minutes. List the newest MRMS bin by UTC date prefix and compare it with the first radar `snapshots` entry. Dispatch `radar-us.yml` only for a later bin, skipping failed source listings or invalid manifests. Deduplicate an already-dispatched bin while its build or publication is pending. The token can be reused if it already grants Actions write access to this repository. The GFS probe and its `20,50 * * * *` schedule are independent.
+The sibling `/v1/radar-eu/` tree uses the same manifest, scales, 12-digit snapshot IDs, and tile atlas layout as `/v1/radar-us/`. Its index identifies `radar-eu` and `OPERA-CIRRUS-DBZH`, includes the OPERA coverage polygon, and carries the EUMETNET attribution. Europe unversioned metadata has a three-minute cache lifetime.
 
-At ten-minute cadence, up to 4,320 builds in a 30-day month would use up to 8,640 runner minutes at two minutes per build, plus any setup and publication overhead. The probe runs outside Actions and skips bins without new data. Time a real twelve-frame job before enabling recurring dispatch. If the sustained build time exceeds two minutes, use incremental frame processing or consider a 20-minute publish cadence. At the same per-build cost, the latter would use up to 4,320 runner minutes per 30 days.
+The builder looks for official `DBZH.h5` objects on the anonymous primary CloudFerro bucket, then uses the ECMWF backup bucket when the primary listing fails, is empty, or a frame is missing. It can discover links through the primary Open Radar Data (ORD) API and its backup as a further fallback. Use the optional environment variable and GitHub Actions secret **`METEOGATE_API_KEY`** only with a free key from the official MeteoGate Developer Portal. The key is used for API discovery. The S3 path is anonymous. [ORD discovery and backup endpoints](https://eumetnet.github.io/openradardata-documentation/2-ORD-API-discovering-and-accessing-data/), [MeteoGate access documentation](https://eumetnet.github.io/meteogate-documentation/2-discovering-and-accessing-data/), [MeteoGate FAQ](https://meteogate.eu/faq/)
+
+```sh
+python -m pip install -r requirements-dev.txt -r requirements-radar-eu.txt
+python -m gwlayers build-radar-eu --out public
+python -m pytest -q tests/test_radar_eu.py
+```
+
+For a local replay, use `--source-root ./fixtures/radar-eu --at 2026-12-01T07:35:00Z --no-previous` with timestamped `OPERA@YYYYMMDDTHHMM@0@DBZH.h5` files. The CLI also supports `--previous-base`, `--workers`, and `--webp-method` as for US radar.
+
+### Radar workflows and cadence
+
+`radar-us.yml` and `radar-eu.yml` run by manual dispatch in separate concurrency groups. They produce artifacts for their own published tree. A later-approved trigger should publish both regions incrementally on a **20-minute grid**. Each snapshot keeps the twelve ten-minute slots, reusing frames found in the prior snapshot where possible and re-encoding atlases for the new slots. The probe can check more often outside Actions. Compare the newest source bin against the first `snapshots` entry for each region and dispatch at most once per 20-minute slot when a new bin exists. Deduplicate while a dispatch is pending. At most 2,160 publish slots occur in a 30-day month. The existing GFS probe and its `20,50 * * * *` schedule remain independent.
+
+### Compose a complete local assets directory
+
+The assets Worker replaces the complete `public/` directory on deployment. Once radar publishes alongside GFS, the **only intended publish input** is the validated output of `compose`. Keep each build in a separate output directory and finish all builds before composing. The GFS builder replaces its output's whole `v1/` directory.
+
+For a first radar publication, read GFS from the live assets origin and overlay both radar build outputs. Run from the checkout with the tracked `public/_headers` and `public/index.html` in place.
+
+```sh
+python -m gwlayers build-radar-us --out /tmp/gwl-radar-us
+python -m gwlayers build-radar-eu --out /tmp/gwl-radar-eu
+python -m gwlayers compose --out public \
+  --live-base https://gustwise-layers.omerd173.workers.dev \
+  --from-dir /tmp/gwl-radar-us --from-dir /tmp/gwl-radar-eu
+```
+
+For offline composition, supply complete build outputs or downloaded artifacts as assets roots containing `v1/`.
+
+```sh
+python -m gwlayers compose --out public \
+  --from-dir /tmp/gwl-gfs --from-dir /tmp/gwl-radar-us --from-dir /tmp/gwl-radar-eu
+```
+
+Each locally supplied tree overlays the matching live tree as a unit. When inputs overlap, the last `--from-dir` wins for the whole tree. For trees absent from all local inputs, `--live-base` supplies the manifest and scales, retained indexes, and every atlas they reference. GFS uses `v1/manifest.json` and `v1/scales.json` alongside `v1/gfs/`. Composition validates all three trees, verifies atlas sizes and lossless WebP layout, and replaces `public/v1` only after every check succeeds. Existing files outside `v1/` stay in place. The command runs locally and performs no publication or cron changes.
 
 ## Builds and deployment
 
@@ -86,7 +121,7 @@ GitHub Actions builds and publishes the layers. Use `workflow_dispatch` for manu
 
 Each deployment replaces the full assets directory. The build carries forward the newest other live run after verifying every file against its index. If verification or download fails, the build publishes the new run alone. The manifest retains up to two runs. `LAYERS_BASE_URL` or `--previous-base` selects the live origin used for this check. `--no-previous` disables live lookups.
 
-The intended deployment uses free GitHub Actions on a public repository and Cloudflare Workers Static Assets on `workers.dev`. It uses no R2 or KV. The workflow deploys when enabled and configured with Cloudflare credentials. If the deployment token is absent, it uploads the built assets as a two-day artifact.
+The current GFS-only deployment uses GitHub Actions on a public repository and Cloudflare Workers Static Assets on `workers.dev`. It uses no R2 or KV. The workflow deploys when enabled and configured with Cloudflare credentials. If the deployment token is absent, it uploads the built assets as a two-day artifact. Before enabling radar publication, route GFS updates through the same compose step so a subsequent GFS deployment preserves the radar trees.
 
 ### Deploy the cron Worker
 
@@ -123,7 +158,7 @@ python -m gwlayers build \
   --frames 2026-11-25T12:00:00Z,2026-11-25T13:00:00Z
 ```
 
-Run the tests with `python -m pytest -q` after installing `requirements-dev.txt`. Set `GWL_FIXTURES` to use fixtures outside the repository's `fixtures/` directory. Tests that require these fixtures skip when the directory is absent.
+For the full suite, install `requirements-dev.txt`, `requirements-radar.txt`, and `requirements-radar-eu.txt`, then run `python -m pytest -q`. Set `GWL_FIXTURES` to use fixtures outside the repository's `fixtures/` directory. Tests that require these fixtures skip when the directory is absent.
 
 ## Attribution / licences
 
@@ -131,6 +166,7 @@ Run the tests with `python -m pytest -q` after installing `requirements-dev.txt`
 - The GFS inputs are provided by Open-Meteo open-data under CC BY 4.0. GustWise modifies them by regridding, quantising, and encoding them into tile atlases. [CC BY 4.0 licence](https://creativecommons.org/licenses/by/4.0/)
 - ECMWF IFS data will be attributed to ECMWF under CC BY 4.0 when enabled. DWD ICON data will be attributed to Deutscher Wetterdienst when enabled.
 - NOAA Multi-Radar/Multi-Sensor (MRMS) data via NODD, processed by GustWise. Use of NOAA data does not imply NOAA endorsement. [NOAA NODD terms](https://registry.opendata.aws/noaa-mrms-pds/)
+- EUMETNET OPERA maximum-reflectivity composite (CIRRUS) via the Open Radar Data API / MeteoGate, regridded and encoded by GustWise under CC BY 4.0. Data reuse does not imply EUMETNET or MeteoGate endorsement. [ORD data policy](https://eumetnet.github.io/openradardata-documentation/1-ORD-API-overview/#data-policy), [CC BY 4.0 licence](https://creativecommons.org/licenses/by/4.0/)
 
 Generated GFS data is published under CC BY 4.0 with the attribution “NOAA GFS via Open-Meteo open-data, processed by GustWise.” The processing code is GPL-2.0-only because it links against `omfiles`. [Code licence](LICENSE)
 

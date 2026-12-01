@@ -78,11 +78,20 @@ def _list_objects(start, end):
 
 def select_observations(now, source_root):
     """Select the earliest file in each of the last twelve UTC bins, preserving gaps."""
-    start = bin_start(now) - timedelta(minutes=STEP_MINUTES * (FRAME_COUNT - 1))
+    start = window_start(now)
     paths = _list_objects(start, now) if source_root is None else source_root.rglob("*.grib2.gz")
+    return select_bins(paths, now, observation_time)
+
+
+def window_start(now):
+    return bin_start(now) - timedelta(minutes=STEP_MINUTES * (FRAME_COUNT - 1))
+
+
+def select_bins(paths, now, get_time):
+    start = window_start(now)
     bins = {}
     for path in paths:
-        stamp = observation_time(path)
+        stamp = get_time(path)
         if stamp is not None and start <= stamp <= now:
             key = bin_start(stamp)
             if key not in bins or (stamp, str(path)) < (bins[key].time, str(bins[key].path)):
