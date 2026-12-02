@@ -1,4 +1,7 @@
 import { probeAndDispatch, type Env } from "./probe.ts";
+import { radarTick } from "./radar.ts";
+
+const GFS_CRON = "20,50 * * * *";
 
 interface WorkersSubtleCrypto extends SubtleCrypto {
   timingSafeEqual(left: ArrayBuffer, right: ArrayBuffer): boolean;
@@ -16,8 +19,8 @@ async function matchesBearer(provided: string, token: string): Promise<boolean> 
 }
 
 export default {
-  scheduled(_controller: unknown, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): void {
-    ctx.waitUntil(probeAndDispatch(env));
+  scheduled(controller: { cron?: string }, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): void {
+    ctx.waitUntil(controller.cron === GFS_CRON ? probeAndDispatch(env) : radarTick(env));
   },
 
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -32,6 +35,14 @@ export default {
         return new Response(null, { status: 401 });
       }
       return Response.json(await probeAndDispatch(env));
+    }
+    if (request.method === "POST" && pathname === "/run-radar") {
+      const authorization = request.headers.get("Authorization");
+      const token = env.GITHUB_DISPATCH_TOKEN;
+      if (!authorization || !token || !(await matchesBearer(authorization, token))) {
+        return new Response(null, { status: 401 });
+      }
+      return Response.json(await radarTick(env));
     }
     return new Response(null, { status: 404 });
   },

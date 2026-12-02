@@ -115,26 +115,19 @@ Each locally supplied tree overlays the matching live tree as a unit. When input
 
 ## Builds and deployment
 
-Cloudflare Cron triggers `gustwise-layers-cron` every 30 minutes (`20,50 * * * *` UTC). The Worker checks Open-Meteo and the live manifest at `https://gustwise-layers.omerd173.workers.dev`. When both GFS grids report the same completed run and the manifest does not list it, the Worker dispatches the `Weather layers` workflow. Probe failures skip dispatch. A GitHub HTTP 422 response is recorded as a non-fatal skip.
+`layers.yml` ("Weather layers") is the only publisher. Every run builds whatever is new (GFS, US radar, Europe radar), then runs `gwlayers compose --live-base` so trees that were not rebuilt are carried over from the live origin, and deploys the complete assets directory. A GFS-only run therefore keeps radar and a radar-only run keeps GFS. A build that fails does not block the others; the run still ends red so the failure is visible. `scripts/verify_deploy.py` checks the live manifests, indexes and tile sizes after each deploy.
 
-GitHub Actions builds and publishes the layers. Use `workflow_dispatch` for manual runs. The GitHub schedule at 05:50, 11:50, 17:50, and 23:50 UTC is a backup. The build skips a run already listed in the live manifest by default. Use `--rebuild` or the workflow's `rebuild` input to build and republish it under the same run ID. The revision is derived from the index metadata and WebP bytes, so a repair with different content gets a new immutable path. Use `--force` to allow a run more than 18 hours old.
+Triggers (Cloudflare Worker `gustwise-layers-cron`):
 
-Each deployment replaces the full assets directory. The build carries forward the newest other live run after verifying every file against its index. If verification or download fails, the build publishes the new run alone. The manifest retains up to two runs. `LAYERS_BASE_URL` or `--previous-base` selects the live origin used for this check. `--no-previous` disables live lookups.
+- `20,50 * * * *` UTC: GFS probe. When both GFS grids report the same completed run and the manifest does not list it, the Worker dispatches the workflow.
+- `5,25,45 * * * *` UTC: radar tick (20-minute grid). It skips when both radar manifests were published within 12 minutes or a publisher run is queued or running, otherwise it dispatches with `gfs=false radar=true`. The build steps themselves skip a bin that is already live.
+- `POST /run` and `POST /run-radar` (Bearer `GITHUB_DISPATCH_TOKEN`) run the two probes on demand.
 
-The current GFS-only deployment uses GitHub Actions on a public repository and Cloudflare Workers Static Assets on `workers.dev`. It uses no R2 or KV. The workflow deploys when enabled and configured with Cloudflare credentials. If the deployment token is absent, it uploads the built assets as a two-day artifact. Before enabling radar publication, route GFS updates through the same compose step so a subsequent GFS deployment preserves the radar trees.
+The GitHub schedule at 05:50, 11:50, 17:50 and 23:50 UTC is only a backup. Manual `workflow_dispatch` inputs: `gfs`, `radar`, `force`, `rebuild`, `deploy`. Use `rebuild` (or `--rebuild`) to republish a GFS run already listed in the live manifest; the revision is derived from the index metadata and WebP bytes, so a repair with different content gets a new immutable path. Use `force` to allow a run more than 18 hours old.
 
-### Deploy the cron Worker
+The GFS build carries forward the newest other live run after verifying every file against its index; if verification or download fails, the build publishes the new run alone. The manifest retains up to two runs. `LAYERS_BASE_URL` or `--previous-base` selects the live origin used for this check. `--no-previous` disables live lookups.
 
-With Cloudflare credentials in the environment, run these commands from the repository root. For `GITHUB_DISPATCH_TOKEN`, use a fine-grained GitHub personal access token limited to `omred173/gustwise-layers` with only **Actions: write**.
-
-```sh
-npx wrangler@4.168.0 deploy --config cron/wrangler.jsonc
-npx wrangler@4.168.0 secret put GITHUB_DISPATCH_TOKEN --config cron/wrangler.jsonc
-```
-
-**Warning:** Running `npx wrangler deploy` from the repository root without `--config` would publish the empty local `public/` tree to the `gustwise-layers` assets Worker and wipe the live tiles.
-
-To roll back the trigger, set `"crons": []` under `triggers` in `cron/wrangler.jsonc` and redeploy the **cron** Worker (`gustwise-layers-cron`) using the deploy command above. Omitting `triggers.crons` leaves the existing schedule in place.
+Hosting is GitHub Actions on a public repository and Cloudflare Workers Static Assets on `workers.dev`. It uses no R2 or KV. Without Cloudflare credentials the composed assets are uploaded as a two-day artifact.
 
 ## Local build
 

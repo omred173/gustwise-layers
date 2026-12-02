@@ -6,7 +6,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "test": "node test/probe.test.ts",
+    "test": "node --test test/probe.test.ts test/radar.test.ts",
     "typecheck": "tsc"
   },
   "devDependencies": {

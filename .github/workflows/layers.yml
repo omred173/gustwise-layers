@@ -1,22 +1,33 @@
 name: Weather layers
 
+# One publisher for every tree (GFS, US radar, EU radar). Each run builds whatever is
+# new, composes the result with the live trees (`gwlayers compose --live-base`) and deploys
+# the complete assets directory, so a GFS-only run keeps radar and a radar-only run keeps GFS.
 on:
   schedule:
-    # Cloudflare Cron is the primary trigger. These backup slots run 5 h 50 min
-    # after the 00/06/12/18Z GFS cycles, near their expected arrival on Open-Meteo.
+    # Backup only. The Cloudflare cron Worker (gustwise-layers-cron) is the primary trigger:
+    # GFS probe at :20/:50 and a radar publish tick every 20 minutes.
     - cron: "50 5,11,17,23 * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: Allow a run older than 18 hours
+        description: Allow a GFS run older than 18 hours
         type: boolean
         default: false
       rebuild:
-        description: Rebuild and republish a run already listed in the live manifest
+        description: Rebuild and republish a GFS run already listed in the live manifest
         type: boolean
         default: false
       deploy:
         description: Deploy the generated assets to Cloudflare
+        type: boolean
+        default: true
+      gfs:
+        description: Build GFS when a new run exists
+        type: boolean
+        default: true
+      radar:
+        description: Build US and Europe radar when a new observation bin exists
         type: boolean
         default: true
 
@@ -28,53 +39,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  probe:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      build: ${{ steps.check.outputs.build }}
-    env:
-      LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd173.workers.dev' }}
-    steps:
-      - name: Is a newer completed GFS run available?
-        id: check
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os, sys, time, urllib.request
-          def get(url):
-              req = urllib.request.Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'gustwise-layers-probe'})
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  return json.load(r)
-          if os.environ['EVENT'] != 'schedule':
-              print('build=true'); sys.exit()
-          try:
-              src = 'https://openmeteo.s3.amazonaws.com/data_spatial'
-              meta = [get(f'{src}/{g}/latest.json') for g in ('ncep_gfs013', 'ncep_gfs025')]
-              refs = {m.get('reference_time') for m in meta}
-              if not all(m.get('completed') is True for m in meta) or len(refs) != 1:
-                  print('build=false', file=sys.stderr); print('build=false'); sys.exit()
-              run_id = refs.pop()[:13].replace('-', '').replace('T', '')
-              live = get(os.environ['LAYERS_BASE_URL'].rstrip('/') + f'/v1/manifest.json?probe={time.time_ns()}')
-              ids = [r['id'] for r in live.get('models', {}).get('gfs', {}).get('runs', [])]
-              build = run_id not in ids
-              print(f'source {run_id}, live {ids}, build={build}', file=sys.stderr)
-              print(f'build={str(build).lower()}')
-          except Exception as error:  # fail open: the build job re-checks everything itself
-              print(f'probe error {error!r}; building', file=sys.stderr)
-              print('build=true')
-          PY
-
   layers:
-    needs: probe
-    if: needs.probe.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
       HAS_CF: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
       HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
       LAYERS_BASE_URL: ${{ vars.LAYERS_BASE_URL || 'https://gustwise-layers.omerd173.workers.dev' }}
+      WANT_GFS: ${{ github.event_name != 'workflow_dispatch' || inputs.gfs }}
+      WANT_RADAR: ${{ github.event_name != 'workflow_dispatch' || inputs.radar }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -84,62 +57,78 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements-radar.txt
+            requirements-radar-eu.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Install dependencies and run tests
-        run: python -m pip install -r requirements-dev.txt && python -m pytest -q
+        run: |
+          python -m pip install -r requirements-dev.txt -r requirements-radar.txt -r requirements-radar-eu.txt
+          python -m pytest -q
 
-      - name: Build weather layers
-        id: build
+      - name: Build GFS
+        id: gfs
+        if: env.WANT_GFS == 'true'
+        continue-on-error: true
         env:
           FORCE: ${{ inputs.force }}
           REBUILD: ${{ inputs.rebuild }}
         run: |
-          args=(build --model gfs --out public)
-          if [[ "$FORCE" == true ]]; then
-            args+=(--force)
-          fi
-          if [[ "$REBUILD" == true ]]; then
-            args+=(--rebuild)
-          fi
+          args=(build --model gfs --out /tmp/gwl/gfs)
+          if [[ "$FORCE" == true ]]; then args+=(--force); fi
+          if [[ "$REBUILD" == true ]]; then args+=(--rebuild); fi
           python -m gwlayers "${args[@]}"
 
-      - name: Summarize asset sizes
-        if: steps.build.outputs.skip != 'true'
+      - name: Build US radar
+        id: us
+        if: env.WANT_RADAR == 'true'
+        continue-on-error: true
+        run: python -m gwlayers build-radar-us --out /tmp/gwl/us
+
+      - name: Build Europe radar
+        id: eu
+        if: env.WANT_RADAR == 'true'
+        continue-on-error: true
         env:
-          BUILD_WALL_TIME_SECONDS: ${{ steps.build.outputs.wall_time_seconds }}
+          METEOGATE_API_KEY: ${{ secrets.METEOGATE_API_KEY }}
+        run: python -m gwlayers build-radar-eu --out /tmp/gwl/eu
+
+      - name: Compose complete assets
+        id: compose
+        env:
+          GFS_BUILT: ${{ steps.gfs.outcome == 'success' && steps.gfs.outputs.skip != 'true' }}
+          US_BUILT: ${{ steps.us.outcome == 'success' && steps.us.outputs.skip != 'true' }}
+          EU_BUILT: ${{ steps.eu.outcome == 'success' && steps.eu.outputs.skip != 'true' }}
+        run: |
+          args=(compose --out public --live-base "$LAYERS_BASE_URL")
+          publish=false
+          for pair in "gfs:$GFS_BUILT" "us:$US_BUILT" "eu:$EU_BUILT"; do
+            name=${pair%%:*}; built=${pair#*:}
+            if [[ "$built" == true && -d "/tmp/gwl/$name/v1" ]]; then
+              args+=(--from-dir "/tmp/gwl/$name"); publish=true
+              echo "- $name: new build published" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- $name: unchanged (kept from live)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          if [[ "$publish" == true ]]; then python -m gwlayers "${args[@]}"; fi
+
+      - name: Summarize asset sizes
+        if: steps.compose.outputs.publish == 'true'
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json
-          import os
           from pathlib import Path
-          from gwlayers.retention import run_directory
-
-          public = Path('public')
-          manifest = json.loads((public / 'v1/manifest.json').read_text(encoding='utf-8'))
-          print('\n### Tile atlas sizes\n')
-          print('| Model | Run | Product | Files | Bytes |')
-          print('| --- | --- | --- | ---: | ---: |')
-          total_files = total_bytes = 0
-          for model, metadata in manifest['models'].items():
-              for run in metadata['runs']:
-                  index = json.loads((public / run_directory(model, run) / 'index.json').read_text(encoding='utf-8'))
-                  for product, sizes in index['files'].items():
-                      files, byte_count = len(sizes), sum(sizes.values())
-                      total_files += files
-                      total_bytes += byte_count
-                      print(f"| {model} | {run['id']} | {product} | {files} | {byte_count:,} |")
-          print(f'| **Total** | | | **{total_files}** | **{total_bytes:,}** |')
-          if wall_time := os.environ.get('BUILD_WALL_TIME_SECONDS'):
-              print(f'\nBuild wall time: {float(wall_time):.2f} s')
+          files = [p for p in Path('public/v1').rglob('*') if p.is_file()]
+          print(f'\nAssets: {len(files)} files, {sum(p.stat().st_size for p in files) / 1e6:.1f} MB')
           PY
 
       - name: Deploy static assets
         id: deploy
         if: >-
-          steps.build.outputs.skip != 'true' && env.HAS_CF == 'true' &&
+          steps.compose.outputs.publish == 'true' && env.HAS_CF == 'true' &&
           env.HAS_CF_ACCOUNT == 'true' && (github.event_name != 'workflow_dispatch' || inputs.deploy)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -148,114 +137,24 @@ jobs:
 
       - name: Verify deployed layers
         if: steps.deploy.outcome == 'success'
-        env:
-          RUN_ID: ${{ steps.build.outputs.run_id }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import subprocess
-          from pathlib import Path
-          from tempfile import TemporaryDirectory
-          from time import monotonic, sleep, time_ns
-          from gwlayers.retention import run_directory
-
-          base = os.environ['LAYERS_BASE_URL'].rstrip('/')
-          run_id = os.environ['RUN_ID']
-          local_manifest = json.loads(Path('public/v1/manifest.json').read_bytes())
-          expected_run = next(run for run in local_manifest['models']['gfs']['runs'] if run['id'] == run_id)
-          directory = run_directory('gfs', expected_run)
-          started = monotonic()
-
-          with TemporaryDirectory() as scratch:
-              response_path = Path(scratch) / 'response'
-
-              def fetch(path, validate, *, bust=False):
-                  url_started = monotonic()
-                  deadline = url_started + 180
-                  delay = 1
-                  attempts = 0
-                  failure = 'deadline exceeded'
-                  while (remaining := deadline - monotonic()) > 0:
-                      attempts += 1
-                      try:
-                          result = subprocess.run(
-                              ['curl', '--silent', '--show-error',
-                               '--header', 'Origin: https://example.invalid',
-                               '--output', str(response_path), '--write-out',
-                               '%{http_code}\n%header{access-control-allow-origin}\n',
-                               f'{base}/{path}' + (f'?smoke={time_ns()}' if bust else '')],
-                              stdout=subprocess.PIPE, text=True, timeout=min(15, remaining),
-                          )
-                          if result.returncode:
-                              raise ValueError(f'curl exited with status {result.returncode}')
-                          status, _, cors = result.stdout.rstrip('\n').partition('\n')
-                          if status != '200':
-                              raise ValueError(f'HTTP {status}')
-                          if cors != '*':
-                              raise ValueError('expected wildcard CORS')
-                          response = response_path.read_bytes()
-                          data = validate(response)
-                      except subprocess.TimeoutExpired:
-                          failure = 'request timed out'
-                      except ValueError as error:
-                          failure = str(error)
-                      else:
-                          elapsed = monotonic() - url_started
-                          print(f'{path} OK ({len(response)} bytes, {elapsed:.1f}s, {attempts} attempts)', flush=True)
-                          return data
-
-                      pause = min(delay, deadline - monotonic())
-                      if pause > 0:
-                          print(f'{path} attempt {attempts} failed ({failure}), retrying in {pause:.1f}s', flush=True)
-                          sleep(pause)
-                          delay = min(delay * 2, 10)
-
-                  elapsed = monotonic() - url_started
-                  raise SystemExit(f'{path} failed after {elapsed:.1f}s and {attempts} attempts ({failure})')
-
-              def check_manifest(response):
-                  manifest = json.loads(response)
-                  runs = manifest.get('models', {}).get('gfs', {}).get('runs', [])
-                  if expected_run not in runs:
-                      raise ValueError(f'manifest is missing the expected publication of run {run_id}')
-
-              def check_index(response):
-                  index = json.loads(response)
-                  if index.get('revision') != expected_run.get('revision'):
-                      raise ValueError('index revision does not match the built run')
-                  return index
-
-              fetch('v1/manifest.json', check_manifest, bust=True)
-              index = fetch(f'{directory}/index.json', check_index)
-              for product in ('wind', 'wx'):
-                  for tile in ('4_1', '1_1'):
-                      path = f'{directory}/{product}/{tile}.webp'
-                      expected = index['files'][product][tile]
-
-                      def check_tile(response):
-                          if len(response) != expected:
-                              raise ValueError(f'{len(response)} bytes, expected {expected}')
-
-                      fetch(path, check_tile)
-
-          print(f'Deployment smoke checks completed in {monotonic() - started:.1f}s')
-          PY
+        run: python scripts/verify_deploy.py
 
       - name: Note missing deployment credentials
-        if: steps.build.outputs.skip != 'true' && (env.HAS_CF != 'true' || env.HAS_CF_ACCOUNT != 'true')
+        if: steps.compose.outputs.publish == 'true' && (env.HAS_CF != 'true' || env.HAS_CF_ACCOUNT != 'true')
         run: |
-          if [[ "$HAS_CF" != true ]]; then
-            echo 'deploy skipped: no CLOUDFLARE_API_TOKEN' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'deploy skipped: no CLOUDFLARE_ACCOUNT_ID' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo 'deploy skipped - missing Cloudflare credentials' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload weather layers artifact
-        if: steps.build.outputs.skip != 'true' && (env.HAS_CF != 'true' || env.HAS_CF_ACCOUNT != 'true')
+        if: steps.compose.outputs.publish == 'true' && (env.HAS_CF != 'true' || env.HAS_CF_ACCOUNT != 'true')
         uses: actions/upload-artifact@v4
         with:
           name: weather-layers
           path: public/
           retention-days: 2
           if-no-files-found: error
+
+      - name: Fail when a build failed
+        if: always() && (steps.gfs.outcome == 'failure' || steps.us.outcome == 'failure' || steps.eu.outcome == 'failure')
+        run: |
+          echo "A build step failed: gfs=${{ steps.gfs.outcome }} us=${{ steps.us.outcome }} eu=${{ steps.eu.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
