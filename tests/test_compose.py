@@ -145,7 +145,7 @@ def test_compose_uses_live_for_missing_local_trees(tmp_path, monkeypatch):
     europe = radar_assets(EU_SPEC)
     write_assets(radar_dir, europe)
     http = FakeHTTP(live)
-    monkeypatch.setattr(compose.requests, "Session", lambda: http)
+    monkeypatch.setattr(compose, "_session", lambda: http)
 
     assert invoke(monkeypatch, out, "--live-base", BASE, "--from-dir", radar_dir) == 0
     assert composed_assets(out) == {**live, **europe}

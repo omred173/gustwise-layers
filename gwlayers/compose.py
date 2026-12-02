@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 import requests
 from PIL import Image
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from .encoding import product_metadata
 from .grid import GRID, atlas_layout
@@ -24,6 +26,16 @@ from .source import BuildError
 LOG = logging.getLogger(__name__)
 TREES = ("gfs", "radar-us", "radar-eu")
 GFS_MARKERS = ("v1/gfs", "v1/manifest.json", "v1/scales.json")
+
+
+def _session():
+    """HTTP session that retries transient connection, read and 5xx failures with backoff."""
+    session = requests.Session()
+    retry = Retry(total=5, connect=5, read=5, status=5, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods=("GET", "HEAD"))
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    session.mount("http://", HTTPAdapter(max_retries=retry))
+    return session
 
 
 def add_compose_parser(commands):
@@ -152,7 +164,7 @@ def compose(args):
     lock_path = args.out.parent / f".gwlayers-radar-{args.out.name}.lock"
     with lock_path.open("a") as lock:
         flock(lock, LOCK_EX)
-        with TemporaryDirectory(prefix=".gwlayers-compose-", dir=args.out.parent) as temporary, requests.Session() as http:
+        with TemporaryDirectory(prefix=".gwlayers-compose-", dir=args.out.parent) as temporary, _session() as http:
             staging = Path(temporary)
             for model in TREES:
                 source = next((path for path in reversed(args.from_dir) if _has_local_tree(path, model)), args.live_base)
