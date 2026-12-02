@@ -137,7 +137,7 @@ jobs:
 
       - name: Verify deployed layers
         if: steps.deploy.outcome == 'success'
-        run: python scripts/verify_deploy.py
+        run: python -m scripts.verify_deploy
 
       - name: Note missing deployment credentials
         if: steps.compose.outputs.publish == 'true' && (env.HAS_CF != 'true' || env.HAS_CF_ACCOUNT != 'true')
