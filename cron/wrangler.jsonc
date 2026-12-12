@@ -4,6 +4,7 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["global_fetch_strictly_public"],
   "workers_dev": true,
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
   "triggers": {
     "crons": ["20,50 * * * *", "5,25,45 * * * *"]
   },
