@@ -5,9 +5,9 @@ name: Weather layers
 # the complete assets directory, so a GFS-only run keeps radar and a radar-only run keeps GFS.
 on:
   schedule:
-    # Backup only. The Cloudflare cron Worker (gustwise-layers-cron) is the primary trigger:
-    # GFS probe at :20/:50 and a radar publish tick every 20 minutes.
-    - cron: "50 5,11,17,23 * * *"
+    # GitHub schedules are best-effort and can be heavily delayed or dropped.
+    # The Cloudflare cron Worker (gustwise-layers-cron) is the primary trigger.
+    - cron: "35 * * * *"
   workflow_dispatch:
     inputs:
       force:

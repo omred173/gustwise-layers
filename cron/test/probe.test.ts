@@ -16,13 +16,15 @@ const sourceBase = "https://openmeteo.s3.amazonaws.com/data_spatial";
 const source013Url = `${sourceBase}/ncep_gfs013/latest.json`;
 const source025Url = `${sourceBase}/ncep_gfs025/latest.json`;
 const manifestUrl = `${bindings.LAYERS_BASE_URL}/v1/manifest.json`;
-const dispatchUrl = `https://api.github.com/repos/${bindings.GITHUB_REPO}/actions/workflows/${bindings.GITHUB_WORKFLOW}/dispatches`;
+const workflowUrl = `https://api.github.com/repos/${bindings.GITHUB_REPO}/actions/workflows/${bindings.GITHUB_WORKFLOW}`;
+const dispatchUrl = `${workflowUrl}/dispatches`;
 const latest = { completed: true, reference_time: "2026-11-30T18:00:00Z" };
+const updated = "2026-11-30T12:00:00Z";
 const runId = "2026113018";
 const previousRunId = "2026113012";
 
 function manifestWith(...ids: string[]): Response {
-  return Response.json({ models: { gfs: { runs: ids.map((id) => ({ id })) } } });
+  return Response.json({ updated, models: { gfs: { runs: ids.map((id) => ({ id })) } } });
 }
 
 type Reply = () => Response;
@@ -31,8 +33,10 @@ function mockUpstreams({
   source013 = () => Response.json(latest),
   source025 = () => Response.json(latest),
   manifest = () => manifestWith(previousRunId),
+  inProgress = () => Response.json({ total_count: 0 }),
+  queued = () => Response.json({ total_count: 0 }),
   dispatch = () => new Response(null, { status: 204 }),
-}: Partial<Record<"source013" | "source025" | "manifest" | "dispatch", Reply>> = {}) {
+}: Partial<Record<"source013" | "source025" | "manifest" | "inProgress" | "queued" | "dispatch", Reply>> = {}) {
   const requests: Request[] = [];
   const mockFetch: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -40,6 +44,8 @@ function mockUpstreams({
     if (request.url === source013Url) return source013();
     if (request.url === source025Url) return source025();
     if (request.url.startsWith(`${manifestUrl}?`)) return manifest();
+    if (request.url === `${workflowUrl}/runs?status=in_progress&per_page=1`) return inProgress();
+    if (request.url === `${workflowUrl}/runs?status=queued&per_page=1`) return queued();
     if (request.url === dispatchUrl) return dispatch();
     throw new Error(`Unexpected request URL ${request.url}`);
   };
@@ -62,23 +68,44 @@ for (const [description, metadata] of Object.entries({
   "an incomplete source": { ...latest, completed: false },
   "mismatched reference times": { ...latest, reference_time: "2026-11-30T12:00:00Z" },
 })) {
-  test(`skips ${description} after the source requests`, async () => {
+  test(`skips ${description} without calling GitHub`, async (t) => {
+    t.mock.method(Date, "now", () => Date.parse("2026-11-30T19:00:00Z"));
     const { requests, mockFetch } = mockUpstreams({ source025: () => Response.json(metadata) });
     assert.deepEqual(await probeAndDispatch(env, mockFetch), {
       action: "skip",
       reason: "source-incomplete",
     });
-    assert.deepEqual(requests.map(({ url }) => url).sort(), [source013Url, source025Url]);
+    assert.deepEqual(requests.map(({ url }) => url.split("?")[0]).sort(), [manifestUrl, source013Url, source025Url]);
     assert.ok(requests.every(({ method }) => method === "GET"));
   });
 }
 
+test("logs an upstream-incomplete error at the aging threshold", async (t) => {
+  const clock = t.mock.method(Date, "now", () => Date.parse("2026-11-30T19:29:59Z"));
+  const error = t.mock.method(console, "error", () => {});
+  const { requests, mockFetch } = mockUpstreams({
+    source013: () => Response.json({ ...latest, completed: false }),
+  });
+  const expected = { action: "skip", reason: "source-incomplete" };
+  assert.deepEqual(await probeAndDispatch(env, mockFetch), expected);
+  assert.equal(error.mock.callCount(), 0);
+
+  clock.mock.mockImplementation(() => Date.parse("2026-11-30T19:30:00Z"));
+  assert.deepEqual(await probeAndDispatch(env, mockFetch), expected);
+  assert.equal(error.mock.callCount(), 1);
+  assert.deepEqual(error.mock.calls[0]?.arguments, [
+    "Weather layers GFS stale: upstream incomplete",
+    { reason: "source-incomplete", ageHours: 7.5, completed: { ncep_gfs013: false, ncep_gfs025: true } },
+  ]);
+  assert.ok(requests.every(({ url }) => !url.startsWith(workflowUrl)));
+});
+
 test("dispatches an unpublished completed run with the workflow inputs", async () => {
   const { requests, mockFetch } = mockUpstreams();
   assert.deepEqual(await probeAndDispatch(env, mockFetch), { action: "dispatched", runId });
-  const [firstSource, secondSource, manifest, dispatch] = requests;
-  assert.equal(requests.length, 4);
-  assert.ok(firstSource && secondSource && manifest && dispatch);
+  const [firstSource, secondSource, manifest, inProgress, queued, dispatch] = requests;
+  assert.equal(requests.length, 6);
+  assert.ok(firstSource && secondSource && manifest && inProgress && queued && dispatch);
   assert.deepEqual([firstSource.url, secondSource.url].sort(), [source013Url, source025Url]);
   assert.ok(manifest.url.startsWith(`${manifestUrl}?probe=`));
   assert.ok(new URL(manifest.url).searchParams.get("probe"));
@@ -86,6 +113,11 @@ test("dispatches an unpublished completed run with the workflow inputs", async (
     assert.equal(request.method, "GET");
     assert.equal(request.headers.get("Cache-Control"), "no-cache");
     assert.equal(request.headers.get("User-Agent"), "gustwise-layers-cron");
+  }
+  assert.deepEqual([inProgress, queued].map(({ url }) => new URL(url).searchParams.get("status")), ["in_progress", "queued"]);
+  for (const request of [inProgress, queued]) {
+    assert.equal(request.method, "GET");
+    assert.equal(request.headers.get("Authorization"), `Bearer ${fixtureToken}`);
   }
   assert.equal(dispatch.url, dispatchUrl);
   assert.equal(dispatch.method, "POST");
@@ -97,6 +129,35 @@ test("dispatches an unpublished completed run with the workflow inputs", async (
     ref: bindings.GITHUB_REF,
     inputs: { force: "false", rebuild: "false", deploy: "true" },
   });
+});
+
+for (const pendingState of ["inProgress", "queued"] as const) {
+  test(`skips an unpublished run while the publisher is ${pendingState}`, async () => {
+    const { requests, mockFetch } = mockUpstreams({ [pendingState]: () => Response.json({ total_count: 1 }) });
+    assert.deepEqual(await probeAndDispatch(env, mockFetch), { action: "skip", reason: "run-pending", runId });
+    assert.ok(requests.every(({ method }) => method === "GET"));
+  });
+}
+
+test("retries a completed source after the previous dispatch stops running without publishing", async () => {
+  let inProgress = false;
+  const { requests, mockFetch } = mockUpstreams({
+    inProgress: () => Response.json({ total_count: inProgress ? 1 : 0 }),
+  });
+  assert.deepEqual(await probeAndDispatch(env, mockFetch), { action: "dispatched", runId });
+  inProgress = true;
+  assert.deepEqual(await probeAndDispatch(env, mockFetch), { action: "skip", reason: "run-pending", runId });
+  inProgress = false;
+  assert.deepEqual(await probeAndDispatch(env, mockFetch), { action: "dispatched", runId });
+  assert.equal(requests.filter(({ method }) => method === "POST").length, 2);
+});
+
+test("reports a failed pending-run check without dispatching", async () => {
+  const { requests, mockFetch } = mockUpstreams({ inProgress: () => new Response(null, { status: 503 }) });
+  assert.deepEqual(await probeAndDispatch(env, mockFetch), {
+    action: "error", reason: "runs-http-error", runId, status: 503,
+  });
+  assert.ok(requests.every(({ method }) => method === "GET"));
 });
 
 test("skips a run already in the manifest and uses a fresh probe URL each time", async () => {
@@ -151,8 +212,8 @@ test("returns an error for a GitHub redirect without following it", async () => 
     runId,
     status: 307,
   });
-  assert.equal(requests.length, 4);
-  assert.equal(requests[3]?.redirect, "manual");
+  assert.equal(requests.length, 6);
+  assert.equal(requests.at(-1)?.redirect, "manual");
 });
 
 test("returns an error for a GitHub 403", async () => {
@@ -205,6 +266,31 @@ test("keeps the scheduled invocation alive while the probe dispatches", async (t
   assert.equal(pending.length, 1);
   await Promise.all(pending);
   assert.ok(requests.some(({ method, url }) => method === "POST" && url === dispatchUrl));
+});
+
+test("logs a single scheduled GFS summary using the same source and manifest reads", async (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-11-30T19:40:00Z"));
+  const { requests, mockFetch } = mockUpstreams({
+    source013: () => Response.json({ ...latest, completed: false }),
+  });
+  t.mock.method(globalThis, "fetch", mockFetch);
+  const info = t.mock.method(console, "info", () => {});
+  t.mock.method(console, "error", () => {});
+  const pending: Promise<unknown>[] = [];
+  worker.scheduled({ cron: "20,50 * * * *" }, env, {
+    waitUntil(promise) { pending.push(promise); },
+  });
+  await Promise.all(pending);
+
+  assert.equal(requests.length, 3);
+  assert.equal(info.mock.callCount(), 1);
+  const [message, summary] = info.mock.calls[0]?.arguments ?? [];
+  assert.equal(message, "Weather layers probe");
+  const { action, reason, statusReason, runId: loggedRunId, status, ageHours } = summary;
+  assert.deepEqual({ action, reason, statusReason, loggedRunId, status, ageHours }, {
+    action: "skip", reason: "source-incomplete", statusReason: "upstream-incomplete",
+    loggedRunId: null, status: "aging", ageHours: 7.7,
+  });
 });
 
 test("serves public health checks and returns 404 for other paths", async () => {

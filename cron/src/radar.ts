@@ -34,7 +34,7 @@ async function liveUpdated(env: Env, fetcher: typeof fetch, region: string, now:
   return Number.isFinite(time) && time <= now + 60_000 ? time : null;
 }
 
-async function runPending(env: Env, fetcher: typeof fetch, token: string): Promise<boolean> {
+export async function runPending(env: Env, fetcher: typeof fetch, token: string): Promise<boolean> {
   for (const status of ["in_progress", "queued"]) {
     const url = `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${env.GITHUB_WORKFLOW}/runs?status=${status}&per_page=1`;
     const response = await fetcher(url, { headers: githubHeaders(token), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
